@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F3,
     VK_RETURN,
@@ -176,7 +177,7 @@ struct GdiCache {
 }
 
 impl GdiCache {
-    fn new(screen_dc: HDC, captured: &CapturedImage) -> Result<Self> {
+    fn new(screen_dc: HDC, captured: &CapturedImage, dpi_scale: f32) -> Result<Self> {
         let w = captured.width as i32;
         let h = captured.height as i32;
 
@@ -212,9 +213,11 @@ impl GdiCache {
         }
         let back_prev = unsafe { SelectObject(back_dc, HGDIOBJ(back_bmp.0)) };
 
+        // Negative height requests exact character height (not cell height) scaled by monitor DPI.
+        let font_h = -((15.0 * dpi_scale).round().clamp(14.0, 42.0) as i32);
         let font = unsafe {
             CreateFontW(
-                14,
+                font_h,
                 0,
                 0,
                 0,
@@ -352,8 +355,18 @@ struct OverlayState {
     laser_trail: Vec<(i32, i32, Instant)>,
     cursor_local: POINT,
     created_at: Instant,
+    dpi_scale: f32,
     gdi: Option<GdiCache>,
     result_slot: Arc<Mutex<Option<OverlayResult>>>,
+}
+
+fn query_system_dpi_scale() -> f32 {
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi >= 96 {
+        (dpi as f32 / 96.0).clamp(1.0, 3.0)
+    } else {
+        1.0
+    }
 }
 
 impl OverlayState {
@@ -384,9 +397,14 @@ impl OverlayState {
             laser_trail: Vec::new(),
             cursor_local: POINT { x: 0, y: 0 },
             created_at: Instant::now(),
+            dpi_scale: query_system_dpi_scale(),
             gdi: None,
             result_slot,
         }
+    }
+
+    fn sc(&self, logical_px: i32) -> i32 {
+        ((logical_px as f32) * self.dpi_scale).round().max(1.0) as i32
     }
 
     fn active_color(&self) -> [u8; 4] {
@@ -514,73 +532,78 @@ impl OverlayState {
 
     fn toolbar_buttons(&self, sel: ScreenRect) -> Vec<ToolbarButton> {
         let row1: &[(ToolbarBtnId, &str, i32)] = &[
-            (ToolbarBtnId::Tool(ToolMode::Select), "选择", 38),
-            (ToolbarBtnId::Tool(ToolMode::Rect), "矩形", 38),
-            (ToolbarBtnId::Tool(ToolMode::RoundedRect), "圆角", 38),
-            (ToolbarBtnId::Tool(ToolMode::Ellipse), "椭圆", 38),
-            (ToolbarBtnId::Tool(ToolMode::Arrow), "箭头", 38),
-            (ToolbarBtnId::Tool(ToolMode::CurvedArrow), "曲线", 38),
-            (ToolbarBtnId::Tool(ToolMode::Freehand), "画笔", 38),
-            (ToolbarBtnId::Tool(ToolMode::Highlight), "高亮", 38),
-            (ToolbarBtnId::Tool(ToolMode::Spotlight), "聚光", 38),
-            (ToolbarBtnId::Tool(ToolMode::Mosaic), "马赛克", 48),
-            (ToolbarBtnId::Tool(ToolMode::GaussianBlur), "模糊", 38),
-            (ToolbarBtnId::Tool(ToolMode::SolidRedact), "遮挡", 38),
-            (ToolbarBtnId::Tool(ToolMode::Text), "文字", 38),
-            (ToolbarBtnId::Tool(ToolMode::StepBadge), "序号", 38),
-            (ToolbarBtnId::Tool(ToolMode::Ruler), "标尺", 38),
-            (ToolbarBtnId::Tool(ToolMode::Laser), "激光", 38),
+            (ToolbarBtnId::Tool(ToolMode::Select), "选择", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::Rect), "矩形", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::RoundedRect), "圆角", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::Ellipse), "椭圆", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::Arrow), "箭头", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::CurvedArrow), "曲线", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::Freehand), "画笔", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::Highlight), "高亮", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::Spotlight), "聚光", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::Mosaic), "马赛克", self.sc(64)),
+            (ToolbarBtnId::Tool(ToolMode::GaussianBlur), "模糊", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::SolidRedact), "遮挡", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::Text), "文字", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::StepBadge), "序号", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::Ruler), "标尺", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::Laser), "激光", self.sc(50)),
         ];
 
+        let swatch_w = self.sc(24);
         let mut row2: Vec<(ToolbarBtnId, &str, i32)> = Vec::with_capacity(24);
         for ci in 0..PALETTE_COLORS.len() {
-            row2.push((ToolbarBtnId::Color(ci), "", 18));
+            row2.push((ToolbarBtnId::Color(ci), "", swatch_w));
         }
-        row2.push((ToolbarBtnId::Stroke(2), "细", 24));
-        row2.push((ToolbarBtnId::Stroke(4), "中", 24));
-        row2.push((ToolbarBtnId::Stroke(7), "粗", 24));
-        row2.push((ToolbarBtnId::MultiToggle, "多区", 38));
-        row2.push((ToolbarBtnId::Undo, "撤销", 38));
-        row2.push((ToolbarBtnId::Redo, "重做", 38));
-        row2.push((ToolbarBtnId::DeleteAnn, "删除", 38));
-        row2.push((ToolbarBtnId::Pin, "贴图", 38));
-        row2.push((ToolbarBtnId::Ocr, "OCR", 38));
-        row2.push((ToolbarBtnId::Translate, "翻译", 38));
-        row2.push((ToolbarBtnId::Save, "保存", 38));
-        row2.push((ToolbarBtnId::Copy, "复制", 42));
-        row2.push((ToolbarBtnId::Cancel, "×", 24));
+        row2.push((ToolbarBtnId::Stroke(2), "细", self.sc(32)));
+        row2.push((ToolbarBtnId::Stroke(4), "中", self.sc(32)));
+        row2.push((ToolbarBtnId::Stroke(7), "粗", self.sc(32)));
+        row2.push((ToolbarBtnId::MultiToggle, "多区", self.sc(50)));
+        row2.push((ToolbarBtnId::Undo, "撤销", self.sc(50)));
+        row2.push((ToolbarBtnId::Redo, "重做", self.sc(50)));
+        row2.push((ToolbarBtnId::DeleteAnn, "删除", self.sc(50)));
+        row2.push((ToolbarBtnId::Pin, "贴图", self.sc(50)));
+        row2.push((ToolbarBtnId::Ocr, "OCR", self.sc(48)));
+        row2.push((ToolbarBtnId::Translate, "翻译", self.sc(50)));
+        row2.push((ToolbarBtnId::Save, "保存", self.sc(50)));
+        row2.push((ToolbarBtnId::Copy, "复制", self.sc(56)));
+        row2.push((ToolbarBtnId::Cancel, "×", self.sc(34)));
 
-        let bar_h = 28;
+        let bar_h = self.sc(38);
+        let gap = self.sc(5);
+        let pad_x = self.sc(8);
+        let pad_y = self.sc(4);
+        let margin = self.sc(6);
         let max_w = self.captured.width as i32;
         let max_h = self.captured.height as i32;
-        let row1_w: i32 = row1.iter().map(|s| s.2 + 3).sum::<i32>() + 6;
-        let row2_w: i32 = row2.iter().map(|s| s.2 + 3).sum::<i32>() + 6;
-        let eff_w = row1_w.max(row2_w).min((max_w - 8).max(80));
+        let row1_w: i32 = row1.iter().map(|s| s.2 + gap).sum::<i32>() + pad_x * 2;
+        let row2_w: i32 = row2.iter().map(|s| s.2 + gap).sum::<i32>() + pad_x * 2;
+        let eff_w = row1_w.max(row2_w).min((max_w - margin * 2).max(120));
 
-        let mut x0 = (sel.right - eff_w).max(4);
-        if x0 + eff_w > max_w - 4 {
-            x0 = (max_w - eff_w - 4).max(4);
+        let mut x0 = (sel.right - eff_w).max(margin);
+        if x0 + eff_w > max_w - margin {
+            x0 = (max_w - eff_w - margin).max(margin);
         }
 
         // Estimate wrapped height
-        let total_bar_h = bar_h * 2 + 4;
-        let mut y0 = sel.bottom + 8;
-        if y0 + total_bar_h > max_h - 4 {
-            y0 = (sel.top - total_bar_h - 8).max(4);
+        let total_bar_h = bar_h * 2 + pad_y * 2;
+        let mut y0 = sel.bottom + self.sc(10);
+        if y0 + total_bar_h > max_h - margin {
+            y0 = (sel.top - total_bar_h - self.sc(10)).max(margin);
         }
 
         let mut btns = Vec::with_capacity(row1.len() + row2.len());
         let mut cy = y0;
         for row_spec in [row1, row2.as_slice()] {
-            let mut cx = x0 + 4;
+            let mut cx = x0 + pad_x;
             for &(id, label, w) in row_spec {
-                if cx + w + 3 > x0 + eff_w && cx > x0 + 4 {
-                    cx = x0 + 4;
+                if cx + w + gap > x0 + eff_w && cx > x0 + pad_x {
+                    cx = x0 + pad_x;
                     cy += bar_h;
                 }
-                let r_right = (cx + w).min(max_w - 4);
-                let r_bottom = (cy + bar_h - 3).min(max_h - 4);
-                let r_top = (cy + 3).min(r_bottom);
+                let r_right = (cx + w).min(max_w - margin);
+                let r_bottom = (cy + bar_h - pad_y).min(max_h - margin);
+                let r_top = (cy + pad_y).min(r_bottom);
                 btns.push(ToolbarButton {
                     id,
                     label,
@@ -591,7 +614,7 @@ impl OverlayState {
                         bottom: r_bottom,
                     },
                 });
-                cx += w + 3;
+                cx += w + gap;
             }
             cy += bar_h;
         }
@@ -939,9 +962,13 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             if !ptr.is_null() {
                 let state = unsafe { &mut *ptr };
+                let win_dpi = unsafe { GetDpiForWindow(hwnd) };
+                if win_dpi >= 96 {
+                    state.dpi_scale = (win_dpi as f32 / 96.0).clamp(1.0, 3.0);
+                }
                 let screen_dc = unsafe { GetDC(hwnd) };
                 if !screen_dc.is_invalid() {
-                    if let Ok(cache) = GdiCache::new(screen_dc, &state.captured) {
+                    if let Ok(cache) = GdiCache::new(screen_dc, &state.captured, state.dpi_scale) {
                         state.gdi = Some(cache);
                     }
                     unsafe {
@@ -1772,6 +1799,7 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                 }
 
                 if state.selection.is_some() {
+                    let h_half = state.sc(5);
                     let hbrush = CreateSolidBrush(COLORREF(0x00FF901E));
                     let mx = (norm.left + norm.right) / 2;
                     let my = (norm.top + norm.bottom) / 2;
@@ -1786,10 +1814,10 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                         (norm.left, my),
                     ] {
                         let hr = RECT {
-                            left: hx - 4,
-                            top: hy - 4,
-                            right: hx + 4,
-                            bottom: hy + 4,
+                            left: hx - h_half,
+                            top: hy - h_half,
+                            right: hx + h_half,
+                            bottom: hy + h_half,
                         };
                         FillRect(back, &hr, hbrush);
                     }
@@ -1806,25 +1834,28 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                             state.extra_selections.len()
                         )
                     };
-                    let badge_y = (norm.top - 24).max(4);
+                    let badge_h = state.sc(26);
+                    let badge_w = state.sc(150);
+                    let badge_y = (norm.top - badge_h - state.sc(6)).max(state.sc(4));
                     let badge_rc = RECT {
                         left: norm.left,
                         top: badge_y,
-                        right: (norm.left + 128).min(w),
-                        bottom: badge_y + 20,
+                        right: (norm.left + badge_w).min(w),
+                        bottom: badge_y + badge_h,
                     };
                     let no_pen = CreatePen(PS_NULL, 0, COLORREF(0));
                     let bg = CreateSolidBrush(COLORREF(0x0028201B)); // M3 Dark Surface #1B2028
                     let prev_pen = SelectObject(back, HGDIOBJ(no_pen.0));
                     let prev_br = SelectObject(back, HGDIOBJ(bg.0));
+                    let badge_r = state.sc(8);
                     let _ = RoundRect(
                         back,
                         badge_rc.left,
                         badge_rc.top,
                         badge_rc.right,
                         badge_rc.bottom,
-                        8,
-                        8,
+                        badge_r,
+                        badge_r,
                     );
                     SelectObject(back, prev_br);
                     SelectObject(back, prev_pen);
@@ -1833,16 +1864,29 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
 
                     // M3 Dark Tonal Floating Toolbar (B1)
                     let btns = state.toolbar_buttons(norm);
+                    let btn_r = state.sc(8);
+                    let sw_r = state.sc(6);
                     if !btns.is_empty() {
                         let min_l = btns.iter().map(|b| b.rect.left).min().unwrap();
                         let min_t = btns.iter().map(|b| b.rect.top).min().unwrap();
                         let max_r = btns.iter().map(|b| b.rect.right).max().unwrap();
                         let max_b = btns.iter().map(|b| b.rect.bottom).max().unwrap();
+                        let pad_x = state.sc(8);
+                        let pad_y = state.sc(6);
+                        let bar_r = state.sc(14);
                         let bar_bg = CreateSolidBrush(COLORREF(0x0028201B)); // #1B2028
                         let bar_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0052463D));
                         let pp = SelectObject(back, HGDIOBJ(bar_pen.0));
                         let pb = SelectObject(back, HGDIOBJ(bar_bg.0));
-                        let _ = RoundRect(back, min_l - 6, min_t - 4, max_r + 6, max_b + 4, 12, 12);
+                        let _ = RoundRect(
+                            back,
+                            min_l - pad_x,
+                            min_t - pad_y,
+                            max_r + pad_x,
+                            max_b + pad_y,
+                            bar_r,
+                            bar_r,
+                        );
                         SelectObject(back, pb);
                         SelectObject(back, pp);
                         let _ = DeleteObject(HGDIOBJ(bar_bg.0));
@@ -1861,14 +1905,14 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                                     btn.rect.top,
                                     btn.rect.right,
                                     btn.rect.bottom,
-                                    6,
-                                    6,
+                                    sw_r,
+                                    sw_r,
                                 );
                                 SelectObject(back, pb);
                                 SelectObject(back, pp);
                                 let _ = DeleteObject(HGDIOBJ(sw_brush.0));
                                 if ci == state.active_color_idx {
-                                    let pen = CreatePen(PS_SOLID, 2, COLORREF(0x00FFFFFF));
+                                    let pen = CreatePen(PS_SOLID, state.sc(2), COLORREF(0x00FFFFFF));
                                     let pp = SelectObject(back, HGDIOBJ(pen.0));
                                     let pb = SelectObject(back, null_brush);
                                     let _ = RoundRect(
@@ -1877,8 +1921,8 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                                         btn.rect.top,
                                         btn.rect.right,
                                         btn.rect.bottom,
-                                        6,
-                                        6,
+                                        sw_r,
+                                        sw_r,
                                     );
                                     SelectObject(back, pb);
                                     SelectObject(back, pp);
@@ -1902,7 +1946,15 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                                 let mut brc = btn.rect;
                                 let pp = SelectObject(back, HGDIOBJ(no_pen.0));
                                 let pb = SelectObject(back, HGDIOBJ(b_brush.0));
-                                let _ = RoundRect(back, brc.left, brc.top, brc.right, brc.bottom, 8, 8);
+                                let _ = RoundRect(
+                                    back,
+                                    brc.left,
+                                    brc.top,
+                                    brc.right,
+                                    brc.bottom,
+                                    btn_r,
+                                    btn_r,
+                                );
                                 SelectObject(back, pb);
                                 SelectObject(back, pp);
                                 let _ = DeleteObject(HGDIOBJ(b_brush.0));
@@ -1992,24 +2044,27 @@ unsafe fn draw_magnifier(
 
     let sample_size = 25;
     let half = sample_size / 2;
-    let mag_size = sample_size * 4;
-    let box_w = mag_size.max(148);
-    let box_h = mag_size + 42;
+    let mag_size = state.sc(125);
+    let box_w = mag_size.max(state.sc(188));
+    let line_h = state.sc(24);
+    let pad = state.sc(6);
+    let box_h = mag_size + line_h * 2 + pad * 2;
+    let offset = state.sc(20);
 
-    let mut mx = cx + 18;
-    if mx + box_w > screen_w - 6 {
-        mx = (cx - box_w - 18).max(4);
+    let mut mx = cx + offset;
+    if mx + box_w > screen_w - pad {
+        mx = (cx - box_w - offset).max(pad);
     }
-    let mut my = cy + 18;
-    if my + box_h > screen_h - 6 {
-        my = (cy - box_h - 18).max(4);
+    let mut my = cy + offset;
+    if my + box_h > screen_h - pad {
+        my = (cy - box_h - offset).max(pad);
     }
 
     let bg_rc = RECT {
-        left: mx - 2,
-        top: my - 2,
-        right: mx + box_w + 2,
-        bottom: my + box_h + 2,
+        left: mx - pad,
+        top: my - pad,
+        right: mx + box_w + pad,
+        bottom: my + box_h + pad,
     };
     let mag_x = mx + (box_w - mag_size) / 2;
     unsafe {
@@ -2017,14 +2072,15 @@ unsafe fn draw_magnifier(
         let border_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0052463D));
         let prev_bp = SelectObject(back, HGDIOBJ(border_pen.0));
         let prev_bb = SelectObject(back, HGDIOBJ(bg.0));
+        let mag_r = state.sc(12);
         let _ = RoundRect(
             back,
             bg_rc.left,
             bg_rc.top,
             bg_rc.right,
             bg_rc.bottom,
-            10,
-            10,
+            mag_r,
+            mag_r,
         );
         SelectObject(back, prev_bb);
         SelectObject(back, prev_bp);
@@ -2063,13 +2119,13 @@ unsafe fn draw_magnifier(
         let line2 = "[C] 复制色值";
         let line1_rc = RECT {
             left: mx,
-            top: my + mag_size + 4,
+            top: my + mag_size + pad,
             right: mx + box_w,
-            bottom: my + mag_size + 22,
+            bottom: my + mag_size + pad + line_h,
         };
         let line2_rc = RECT {
             left: mx,
-            top: my + mag_size + 22,
+            top: my + mag_size + pad + line_h,
             right: mx + box_w,
             bottom: my + box_h,
         };
