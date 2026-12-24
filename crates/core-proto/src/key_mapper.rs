@@ -165,7 +165,7 @@ pub struct ActionDef {
     pub group: &'static str,
 }
 
-pub const ACTION_CATALOG: [ActionDef; 32] = [
+pub const ACTION_CATALOG: [ActionDef; 38] = [
     ActionDef { id: "none", label: "保持系统默认（不映射）", group: "基础" },
     ActionDef { id: "send", label: "发送消息 (Enter)", group: "AI 对话" },
     ActionDef { id: "scroll_up", label: "对话向上滚动 (滚轮上)", group: "AI 对话" },
@@ -195,6 +195,12 @@ pub const ACTION_CATALOG: [ActionDef; 32] = [
     ActionDef { id: "screenshot_ocr", label: "🔍 截图文字识别 (离线 OCR)", group: "截图与识别" },
     ActionDef { id: "screenshot_translate", label: "🌐 截图翻译 (OCR + 翻译)", group: "截图与识别" },
     ActionDef { id: "pin_capture", label: "📌 截图并置顶贴图", group: "截图与识别" },
+    ActionDef { id: "screenshot_repeat_last", label: "🔁 重复上次区域截图", group: "截图与识别" },
+    ActionDef { id: "screenshot_delayed", label: "⏱️ 延时截图 (3s / 5s)", group: "截图与识别" },
+    ActionDef { id: "screenshot_scroll", label: "📜 滚动长截图", group: "截图与识别" },
+    ActionDef { id: "pin_clipboard", label: "📋 剪贴板图片置顶贴图", group: "截图与识别" },
+    ActionDef { id: "selection_translate", label: "✨ 划词翻译 (Ctrl+C + 浮窗)", group: "截图与识别" },
+    ActionDef { id: "record_gif", label: "🎞️ 区域 GIF 录屏", group: "截图与识别" },
     ActionDef { id: "show_desktop", label: "老板键 / 返回桌面 (Win+D)", group: "窗口与系统" },
     ActionDef { id: "system_mute", label: "🔇 系统全局静音 / 取消静音", group: "媒体" },
     ActionDef { id: "media_play_pause", label: "⏯️ 播放 / 暂停媒体", group: "媒体" },
@@ -616,12 +622,18 @@ mod tests {
     #[test]
     fn catalog_and_buttons_completeness() {
         assert_eq!(REMOTE_BUTTONS.len(), 14);
-        assert_eq!(ACTION_CATALOG.len(), 32);
+        assert_eq!(ACTION_CATALOG.len(), 38);
         for required in [
             "screenshot_region",
             "screenshot_ocr",
             "screenshot_translate",
             "pin_capture",
+            "screenshot_repeat_last",
+            "screenshot_delayed",
+            "screenshot_scroll",
+            "pin_clipboard",
+            "selection_translate",
+            "record_gif",
         ] {
             assert!(
                 ACTION_CATALOG.iter().any(|a| a.id == required),

@@ -71,6 +71,16 @@ pub enum ControlRequest {
         source_lang: Option<String>,
         target_lang: Option<String>,
     },
+    RunFormulaLatex {
+        image_path: Option<String>,
+        text: String,
+    },
+    PinImageFile {
+        path: String,
+    },
+    PinTextCard {
+        text: String,
+    },
     GetLastOcrResult,
     TriggerCapture {
         action: String,
@@ -511,6 +521,21 @@ pub fn dispatch_control_request(req: ControlRequest, bridge: &Arc<HbgBridge>) ->
             Ok(res) => ControlResponse::ok(res),
             Err(e) => ControlResponse::err(e.to_string()),
         },
+        ControlRequest::RunFormulaLatex { image_path, text } => {
+            let opt_p = image_path.as_deref().map(Path::new);
+            match bridge.run_formula_latex(opt_p, &text) {
+                Ok(res) => ControlResponse::ok(res),
+                Err(e) => ControlResponse::err(e.to_string()),
+            }
+        }
+        ControlRequest::PinImageFile { path } => match bridge.pin_local_image_file(Path::new(&path)) {
+            Ok(()) => ControlResponse::ok_empty(),
+            Err(e) => ControlResponse::err(e.to_string()),
+        },
+        ControlRequest::PinTextCard { text } => match bridge.pin_text_card(&text) {
+            Ok(()) => ControlResponse::ok_empty(),
+            Err(e) => ControlResponse::err(e.to_string()),
+        },
         ControlRequest::GetLastOcrResult => match bridge.last_ocr_result() {
             Some(res) => ControlResponse::ok(res),
             None => ControlResponse::ok_empty(),
@@ -520,6 +545,14 @@ pub fn dispatch_control_request(req: ControlRequest, bridge: &Arc<HbgBridge>) ->
                 "ocr" | "screenshot_ocr" => SuiteAction::ScreenshotOcr,
                 "translate" | "screenshot_translate" => SuiteAction::ScreenshotTranslate,
                 "pin" | "pin_capture" => SuiteAction::PinCapture,
+                "repeat" | "repeat_last" | "screenshot_repeat_last" => {
+                    SuiteAction::ScreenshotRepeatLast
+                }
+                "delayed" | "screenshot_delayed" => SuiteAction::ScreenshotDelayed,
+                "scroll" | "screenshot_scroll" => SuiteAction::ScreenshotScroll,
+                "pin_clipboard" => SuiteAction::PinClipboard,
+                "selection_translate" | "select_translate" => SuiteAction::SelectionTranslate,
+                "gif" | "record_gif" => SuiteAction::RecordGif,
                 _ => SuiteAction::ScreenshotRegion,
             };
             bridge.trigger_suite_action(suite_act);
@@ -740,6 +773,37 @@ impl ControlPipeClient {
             source_lang: source_lang.map(ToOwned::to_owned),
             target_lang: target_lang.map(ToOwned::to_owned),
         })
+    }
+
+    pub fn run_formula_latex(
+        &self,
+        image_path: Option<&str>,
+        text: &str,
+    ) -> Result<TranslateResponse> {
+        self.call_typed(&ControlRequest::RunFormulaLatex {
+            image_path: image_path.map(ToOwned::to_owned),
+            text: text.to_owned(),
+        })
+    }
+
+    pub fn pin_image_file(&self, path: &str) -> Result<()> {
+        let resp = self.call(&ControlRequest::PinImageFile {
+            path: path.to_owned(),
+        })?;
+        if !resp.ok {
+            bail!("{}", resp.error.unwrap_or_else(|| "RPC failed".to_owned()));
+        }
+        Ok(())
+    }
+
+    pub fn pin_text_card(&self, text: &str) -> Result<()> {
+        let resp = self.call(&ControlRequest::PinTextCard {
+            text: text.to_owned(),
+        })?;
+        if !resp.ok {
+            bail!("{}", resp.error.unwrap_or_else(|| "RPC failed".to_owned()));
+        }
+        Ok(())
     }
 
     pub fn get_last_ocr_result(&self) -> Result<Option<LastOcrResult>> {

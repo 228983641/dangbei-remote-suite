@@ -1,6 +1,8 @@
 pub mod manager;
 pub mod model_store;
+pub mod qr;
 pub mod rapid_ocr;
+pub mod table;
 pub mod winrt_ocr;
 
 use std::path::PathBuf;
@@ -10,7 +12,9 @@ use thiserror::Error;
 
 pub use manager::{IdleWatcherGuard, OcrManager};
 pub use model_store::{DownloadProgress, MODEL_MANIFEST, ModelAsset, ModelMirror, ModelStore, ORT_ZIP_URL};
+pub use qr::{QrCodeResult, detect_qr_codes};
 pub use rapid_ocr::{RapidOcrEngine, TextBox, ctc_greedy_decode, extract_db_boxes, sort_text_boxes};
+pub use table::{ocr_lines_to_csv, ocr_lines_to_markdown, reconstruct_table, table_to_csv, table_to_markdown};
 pub use winrt_ocr::WinRtOcr;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

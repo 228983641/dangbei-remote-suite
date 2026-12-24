@@ -14,8 +14,10 @@ use audio_win::send_input::{WinHotkeyExecutor, tap_hotkey};
 use audio_win::wasapi::{AudioDeviceInfo, VirtualMicSink, list_output_devices};
 use audio_win::window_ops::{ActionCallbacks, SuiteAction, execute_action};
 use capture_win::{
-    CapturedImage, OverlayAction, PinHandle, copy_image_rgba, copy_text, run_selection_overlay,
-    spawn_pin_window,
+    CapturedImage, OverlayAction, PinCallbacks, PinHandle, ScreenRect, capture_region,
+    copy_image_rgba, copy_text, read_clipboard_text, render_text_card, run_region_gif_recorder,
+    run_scroll_capture, run_selection_overlay, spawn_pin_from_clipboard, spawn_pin_from_file,
+    spawn_pin_window_with_callbacks,
 };
 use core_proto::config::{APP_VERSION, AppConfig};
 use core_proto::hbg_decoder::StreamingHbgDecoder;
@@ -24,10 +26,13 @@ use core_proto::ime_profiles::{
 };
 use core_proto::ipc::{Command as EtwCommand, PIPE_NAME_ETW, PipeFrame, PipeMessage};
 use core_proto::key_mapper::{KeyMapperEngine, MapperOutput};
-use ocr_engine::OcrLine;
+use ocr_engine::{OcrLine, QrCodeResult, detect_qr_codes};
 use serde::{Deserialize, Serialize};
 use translator::{TranslateRequest, TranslatorRouter};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
@@ -52,6 +57,8 @@ pub struct LastOcrResult {
     pub provider_used: String,
     pub image_path: String,
     pub lines: Vec<OcrLine>,
+    pub qr_codes: Vec<QrCodeResult>,
+    pub latex_formula: String,
     pub elapsed_ms: u64,
 }
 
@@ -863,6 +870,64 @@ impl HbgBridge {
         }
     }
 
+    fn pin_callbacks(self: &Arc<Self>) -> PinCallbacks {
+        let weak_ocr = Arc::downgrade(self);
+        let weak_tr = Arc::downgrade(self);
+        let weak_save = Arc::downgrade(self);
+        PinCallbacks {
+            on_ocr: Some(Arc::new(move |img| {
+                if let Some(b) = weak_ocr.upgrade() {
+                    thread::spawn(move || {
+                        let _ = b.finish_ocr_or_translate(img, false, true);
+                    });
+                }
+            })),
+            on_translate: Some(Arc::new(move |img| {
+                if let Some(b) = weak_tr.upgrade() {
+                    thread::spawn(move || {
+                        let _ = b.finish_ocr_or_translate(img, true, true);
+                    });
+                }
+            })),
+            on_save: Some(Arc::new(move |img| {
+                if let Some(b) = weak_save.upgrade() {
+                    let dir = b.config().capture.save_dir;
+                    if let Ok(path) = save_capture_png(&img, &dir) {
+                        b.inner.lock().unwrap().last_activity =
+                            format!("💾 已保存贴图：{}", path.display());
+                    }
+                }
+            })),
+        }
+    }
+
+    fn persist_last_region(&self, rect: ScreenRect) {
+        let arr = [rect.left, rect.top, rect.right, rect.bottom];
+        let _ = self.update_config_patch(&serde_json::json!({
+            "capture": { "last_region": arr }
+        }));
+    }
+
+    pub fn pin_local_image_file(self: &Arc<Self>, path: &Path) -> Result<()> {
+        let handle = spawn_pin_from_file(path, self.pin_callbacks())?;
+        let mut pins = self.pin_windows.lock().unwrap();
+        pins.retain(|p| p.is_open());
+        pins.push(handle);
+        self.inner.lock().unwrap().last_activity =
+            format!("📌 已置顶本地图片：{}", path.display());
+        Ok(())
+    }
+
+    pub fn pin_text_card(self: &Arc<Self>, text: &str) -> Result<()> {
+        let card = render_text_card(text)?;
+        let handle = spawn_pin_window_with_callbacks(card, self.pin_callbacks())?;
+        let mut pins = self.pin_windows.lock().unwrap();
+        pins.retain(|p| p.is_open());
+        pins.push(handle);
+        self.inner.lock().unwrap().last_activity = "📌 已置顶文本卡片".to_owned();
+        Ok(())
+    }
+
     pub fn trigger_suite_action(self: &Arc<Self>, action: SuiteAction) {
         if self
             .capture_in_flight
@@ -885,11 +950,87 @@ impl HbgBridge {
             });
     }
 
-    fn run_capture_pipeline(&self, action: SuiteAction) -> Result<()> {
+    fn run_capture_pipeline(self: &Arc<Self>, action: SuiteAction) -> Result<()> {
         let cfg = self.config();
+
+        // A1: Repeat Last Region without opening overlay
+        if action == SuiteAction::ScreenshotRepeatLast {
+            if let Some([l, t, r, b]) = cfg.capture.last_region {
+                let rect = ScreenRect::new(l, t, r, b).normalized();
+                if rect.width() >= 2 && rect.height() >= 2 {
+                    let img = capture_region(rect)?;
+                    copy_image_rgba(&img)?;
+                    if !cfg.capture.save_dir.trim().is_empty() {
+                        let _ = save_capture_png(&img, &cfg.capture.save_dir);
+                    }
+                    self.inner.lock().unwrap().last_activity =
+                        format!("🔁 已重复截取上次区域 ({}x{})", img.width, img.height);
+                    return Ok(());
+                }
+            }
+        }
+
+        // C3: Pin directly from Windows clipboard
+        if action == SuiteAction::PinClipboard {
+            let handle = spawn_pin_from_clipboard(self.pin_callbacks())?;
+            let mut pins = self.pin_windows.lock().unwrap();
+            pins.retain(|p| p.is_open());
+            pins.push(handle);
+            self.inner.lock().unwrap().last_activity = "📋 已将剪贴板图片置顶贴图".to_owned();
+            return Ok(());
+        }
+
+        // D3: Global Selection Translate (划词翻译)
+        if action == SuiteAction::SelectionTranslate {
+            return self.run_selection_translate();
+        }
+
+        // A2: Delayed Capture (3s / 5s countdown)
+        if action == SuiteAction::ScreenshotDelayed {
+            let secs = cfg.capture.delayed_secs.clamp(1, 15);
+            for rem in (1..=secs).rev() {
+                self.inner.lock().unwrap().last_activity = format!("⏱️ 延时截图倒计时 {rem} 秒...");
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+
         let Some(overlay_res) = run_selection_overlay(cfg.capture.auto_snap_windows)? else {
             return Ok(());
         };
+        self.persist_last_region(overlay_res.region);
+
+        // A3: Scrolling Long Screenshot
+        if action == SuiteAction::ScreenshotScroll {
+            self.inner.lock().unwrap().last_activity =
+                "📜 正在自动滚动拼接长截图（按 Esc 可提前结束）...".to_owned();
+            let stitched = run_scroll_capture(overlay_res.region, 24, 320)?;
+            copy_image_rgba(&stitched)?;
+            let saved = save_capture_png(&stitched, &cfg.capture.save_dir)?;
+            let handle = spawn_pin_window_with_callbacks(stitched, self.pin_callbacks())?;
+            let mut pins = self.pin_windows.lock().unwrap();
+            pins.retain(|p| p.is_open());
+            pins.push(handle);
+            self.inner.lock().unwrap().last_activity =
+                format!("📜 滚动长截图已完成并置顶：{}", saved.display());
+            return Ok(());
+        }
+
+        // E1: Pure-Rust Region GIF Recording
+        if action == SuiteAction::RecordGif {
+            let gif_path = build_capture_path(&cfg.capture.save_dir, "dangbei_rec", "gif")?;
+            self.inner.lock().unwrap().last_activity =
+                "🎞️ 正在录制区域 GIF（点击 Stop & Save 或按 Enter/F9 停止）...".to_owned();
+            if let Some(saved) =
+                run_region_gif_recorder(overlay_res.region, cfg.capture.gif_fps, 30, &gif_path)?
+            {
+                let p_str = saved.display().to_string();
+                let _ = copy_text(&p_str);
+                self.inner.lock().unwrap().last_activity = format!("🎞️ GIF 已保存并复制路径：{p_str}");
+            } else {
+                self.inner.lock().unwrap().last_activity = "已取消 GIF 录屏".to_owned();
+            }
+            return Ok(());
+        }
 
         let chosen_action = match (action, overlay_res.action) {
             (SuiteAction::ScreenshotOcr, OverlayAction::Copy) => OverlayAction::Ocr,
@@ -905,10 +1046,21 @@ impl HbgBridge {
                 if !cfg.capture.save_dir.trim().is_empty() {
                     let _ = save_capture_png(&overlay_res.image, &cfg.capture.save_dir);
                 }
-                self.inner.lock().unwrap().last_activity = "📸 已复制截图到剪贴板".to_owned();
+                for extra in &overlay_res.extra_images {
+                    let _ = save_capture_png(extra, &cfg.capture.save_dir);
+                }
+                let extra_cnt = overlay_res.extra_images.len();
+                self.inner.lock().unwrap().last_activity = if extra_cnt > 0 {
+                    format!("📸 已复制主截图并额外保存 {extra_cnt} 个多选区域")
+                } else {
+                    "📸 已复制截图到剪贴板".to_owned()
+                };
             }
             OverlayAction::SavePng => {
                 let path = save_capture_png(&overlay_res.image, &cfg.capture.save_dir)?;
+                for extra in &overlay_res.extra_images {
+                    let _ = save_capture_png(extra, &cfg.capture.save_dir);
+                }
                 if cfg.capture.copy_to_clipboard {
                     let _ = copy_image_rgba(&overlay_res.image);
                 }
@@ -916,10 +1068,16 @@ impl HbgBridge {
                     format!("💾 已保存截图：{}", path.display());
             }
             OverlayAction::Pin => {
-                let handle = spawn_pin_window(overlay_res.image)?;
+                let cbs = self.pin_callbacks();
+                let handle = spawn_pin_window_with_callbacks(overlay_res.image, cbs.clone())?;
                 let mut pins = self.pin_windows.lock().unwrap();
                 pins.retain(|p| p.is_open());
                 pins.push(handle);
+                for extra in overlay_res.extra_images {
+                    if let Ok(eh) = spawn_pin_window_with_callbacks(extra, cbs.clone()) {
+                        pins.push(eh);
+                    }
+                }
                 self.inner.lock().unwrap().last_activity = "📌 已置顶贴图".to_owned();
             }
             OverlayAction::Ocr => {
@@ -932,11 +1090,94 @@ impl HbgBridge {
         Ok(())
     }
 
+    fn run_selection_translate(&self) -> Result<()> {
+        let cfg = self.config();
+        let prev_clip = read_clipboard_text().ok();
+        let sentinel = format!("__DANGBEI_SEL_{}__", unix_ms());
+        let _ = copy_text(&sentinel);
+
+        // Wait briefly for Alt/Shift/Win modifiers from the global hotkey (e.g. Ctrl+Alt+D)
+        // to be released so the target window receives a clean Ctrl+C instead of Ctrl+Alt+C.
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(350) {
+            let mod_down = unsafe {
+                let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let lwin = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0;
+                let rwin = (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                alt || shift || lwin || rwin
+            };
+            if !mod_down {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        thread::sleep(Duration::from_millis(35));
+        tap_hotkey("lctrl+c");
+        thread::sleep(Duration::from_millis(140));
+
+        let copied = read_clipboard_text().unwrap_or_default();
+        // Restore previous clipboard cleanly (or clear sentinel if clipboard had no prior text)
+        match prev_clip {
+            Some(prev) => {
+                if copied == sentinel || !cfg.ocr.auto_copy_text {
+                    let _ = copy_text(&prev);
+                }
+            }
+            None => {
+                if copied == sentinel {
+                    let _ = copy_text("");
+                }
+            }
+        }
+
+        let selected = if copied == sentinel {
+            String::new()
+        } else {
+            copied.trim().to_owned()
+        };
+
+        if selected.is_empty() {
+            self.inner.lock().unwrap().last_activity = "✨ 划词翻译：未检测到选中文本".to_owned();
+            return Ok(());
+        }
+
+        let router = TranslatorRouter::from_config(&cfg.translation);
+        let req = TranslateRequest::to_target(&selected, &cfg.translation.target_lang);
+        let tr = router
+            .translate(&req)
+            .map_err(|e| anyhow::anyhow!("划词翻译失败: {e}"))?;
+
+        if cfg.ocr.auto_copy_text && !tr.translated_text.is_empty() {
+            let _ = copy_text(&tr.translated_text);
+        }
+
+        let record = LastOcrResult {
+            timestamp_ms: unix_ms(),
+            mode: "selection_translate".to_owned(),
+            source_text: selected,
+            translated_text: tr.translated_text,
+            engine_used: "selection".to_owned(),
+            provider_used: tr.provider_used,
+            image_path: String::new(),
+            lines: Vec::new(),
+            qr_codes: Vec::new(),
+            latex_formula: String::new(),
+            elapsed_ms: tr.elapsed_ms,
+        };
+        record.save_atomic(&LastOcrResult::default_path())?;
+        *self.last_ocr.lock().unwrap() = Some(record);
+        self.inner.lock().unwrap().last_activity = "✨ 划词翻译完成".to_owned();
+
+        self.launch_floating_popup();
+        Ok(())
+    }
+
     pub fn finish_ocr_or_translate(
         &self,
         image: CapturedImage,
         do_translate: bool,
-        focus_ui: bool,
+        show_result_ui: bool,
     ) -> Result<LastOcrResult> {
         let cfg = self.config();
         let preview_path = AppConfig::default_data_dir().join("last_capture.png");
@@ -945,13 +1186,25 @@ impl HbgBridge {
         }
         image.save_png(&preview_path)?;
 
+        // D2: Pure-Rust QR code recognition alongside OCR
+        let qr_codes = detect_qr_codes(&image.rgba, image.width, image.height);
         let ocr_res = run_ocr_for_tray(&image, &cfg.ocr, &self.ocr_worker)?;
+
+        let mut source_text = ocr_res.text;
+        if source_text.trim().is_empty() && !qr_codes.is_empty() {
+            source_text = qr_codes
+                .iter()
+                .map(|q| q.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+
         let mut translated_text = String::new();
         let mut provider_used = String::new();
 
-        if do_translate && !ocr_res.text.trim().is_empty() {
+        if do_translate && !source_text.trim().is_empty() {
             let router = TranslatorRouter::from_config(&cfg.translation);
-            let req = TranslateRequest::to_target(&ocr_res.text, &cfg.translation.target_lang);
+            let req = TranslateRequest::to_target(&source_text, &cfg.translation.target_lang);
             let tr = router
                 .translate(&req)
                 .map_err(|e| anyhow::anyhow!("翻译失败: {e}"))?;
@@ -963,7 +1216,7 @@ impl HbgBridge {
             let clip_text = if do_translate && !translated_text.trim().is_empty() {
                 &translated_text
             } else {
-                &ocr_res.text
+                &source_text
             };
             if !clip_text.is_empty() {
                 let _ = copy_text(clip_text);
@@ -977,12 +1230,14 @@ impl HbgBridge {
             } else {
                 "ocr".to_owned()
             },
-            source_text: ocr_res.text,
+            source_text,
             translated_text,
             engine_used: ocr_res.engine_used,
             provider_used,
             image_path: preview_path.display().to_string(),
             lines: ocr_res.lines,
+            qr_codes,
+            latex_formula: String::new(),
             elapsed_ms: ocr_res.elapsed_ms,
         };
 
@@ -995,10 +1250,45 @@ impl HbgBridge {
             "🔍 截图识别完成".to_owned()
         };
 
-        if focus_ui {
-            self.focus_or_launch_ui(Some("ocr"));
+        if show_result_ui {
+            if cfg.capture.show_floating_popup {
+                self.launch_floating_popup();
+            } else {
+                self.focus_or_launch_ui(Some("ocr"));
+            }
         }
         Ok(record)
+    }
+
+    pub fn run_formula_latex(
+        &self,
+        image_path: Option<&Path>,
+        ocr_text: &str,
+    ) -> Result<translator::TranslateResponse> {
+        let cfg = self.config();
+        let router = TranslatorRouter::from_config(&cfg.translation);
+        let png_bytes = image_path.and_then(|p| fs::read(p).ok());
+        let resp = router
+            .recognize_formula_latex(png_bytes.as_deref(), ocr_text)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        if let Some(ref mut last) = *self.last_ocr.lock().unwrap() {
+            last.latex_formula = resp.translated_text.clone();
+            let _ = last.save_atomic(&LastOcrResult::default_path());
+        }
+        Ok(resp)
+    }
+
+    pub fn launch_floating_popup(&self) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = Command::new(exe)
+                .arg("--popup")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
     }
 
     pub fn run_ocr_on_path(&self, image_path: &Path) -> Result<LastOcrResult> {
@@ -1118,7 +1408,8 @@ fn resolve_ime_hotkey(cfg: &AppConfig) -> (String, HotkeyMode) {
     (preset.hotkey.to_owned(), mode)
 }
 
-fn save_capture_png(img: &CapturedImage, configured_dir: &str) -> Result<PathBuf> {
+pub(crate) fn build_capture_path(configured_dir: &str, prefix: &str, ext: &str) -> Result<PathBuf> {
+    static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
     let dir = if configured_dir.trim().is_empty() {
         std::env::var_os("USERPROFILE")
             .map(|u| PathBuf::from(u).join("Pictures").join("DangbeiScreenshots"))
@@ -1127,7 +1418,12 @@ fn save_capture_png(img: &CapturedImage, configured_dir: &str) -> Result<PathBuf
         PathBuf::from(configured_dir.trim())
     };
     fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("dangbei_capture_{}.png", unix_ms()));
+    let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(dir.join(format!("{prefix}_{}_{seq}.{ext}", unix_ms())))
+}
+
+fn save_capture_png(img: &CapturedImage, configured_dir: &str) -> Result<PathBuf> {
+    let path = build_capture_path(configured_dir, "dangbei_capture", "png")?;
     img.save_png(&path)?;
     Ok(path)
 }

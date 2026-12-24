@@ -29,6 +29,7 @@ use crate::control_ipc::{ControlPipeClient, ControlPipeServer};
 use crate::diagnostics::execute_setup_elevated;
 use crate::ocr_worker::run_ocr_worker_server;
 use crate::tray::run_tray_loop;
+use crate::ui::popup::run_floating_popup;
 use crate::ui::run_ui_window;
 use crate::updater::apply_update_elevated;
 
@@ -85,6 +86,9 @@ enum CliMode {
     Ui {
         tab: Option<String>,
     },
+    Popup {
+        file: Option<String>,
+    },
     OcrWorker {
         pipe: Option<String>,
         idle_secs: u64,
@@ -102,6 +106,7 @@ fn parse_cli() -> Result<CliMode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode = "tray";
     let mut tab: Option<String> = None;
+    let mut file: Option<String> = None;
     let mut pipe: Option<String> = None;
     let mut idle_secs: u64 = 90;
     let mut etw_pipe: Option<String> = None;
@@ -120,6 +125,15 @@ fn parse_cli() -> Result<CliMode> {
             }
             "--ui" => {
                 mode = "ui";
+            }
+            "--popup" => {
+                mode = "popup";
+            }
+            "--file" => {
+                i += 1;
+                if i < args.len() {
+                    file = Some(args[i].clone());
+                }
             }
             "--ocr-worker" => {
                 mode = "ocr-worker";
@@ -176,6 +190,7 @@ fn parse_cli() -> Result<CliMode> {
 
     match mode {
         "ui" => Ok(CliMode::Ui { tab }),
+        "popup" => Ok(CliMode::Popup { file }),
         "ocr-worker" => Ok(CliMode::OcrWorker { pipe, idle_secs }),
         "setup-elevated" => Ok(CliMode::SetupElevated {
             action: setup_action.ok_or_else(|| anyhow::anyhow!("--setup-elevated requires action"))?,
@@ -222,6 +237,7 @@ fn main() -> Result<()> {
             };
             run_ui_window(tab.as_deref())
         }
+        CliMode::Popup { file } => run_floating_popup(file.as_deref()),
         CliMode::Headless {
             etw_pipe,
             control_pipe,
@@ -343,6 +359,52 @@ mod tests {
         let encoded = serde_json::to_string(&req).unwrap();
         let decoded: ControlRequest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, req);
+
+        // v2.1.0 config defaults & last_region persistence + new RPC serialization
+        let v21_cfg = client
+            .update_config(serde_json::json!({
+                "capture": {
+                    "last_region": [100, 200, 500, 600],
+                    "delayed_secs": 5,
+                    "gif_fps": 15
+                }
+            }))
+            .expect("UpdateConfig v2.1");
+        assert_eq!(v21_cfg.capture.last_region, Some([100, 200, 500, 600]));
+        assert_eq!(v21_cfg.capture.delayed_secs, 5);
+        assert_eq!(v21_cfg.capture.gif_fps, 15);
+        assert_eq!(v21_cfg.capture.hotkey_selection_translate, "ctrl+alt+d");
+
+        let req_latex = ControlRequest::RunFormulaLatex {
+            image_path: Some("test.png".to_owned()),
+            text: "E=mc^2".to_owned(),
+        };
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(&serde_json::to_string(&req_latex).unwrap())
+                .unwrap(),
+            req_latex
+        );
+        let req_pin_file = ControlRequest::PinImageFile {
+            path: "sample.jpg".to_owned(),
+        };
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(&serde_json::to_string(&req_pin_file).unwrap())
+                .unwrap(),
+            req_pin_file
+        );
+        let req_pin_text = ControlRequest::PinTextCard {
+            text: "Hello\n---\n你好".to_owned(),
+        };
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(&serde_json::to_string(&req_pin_text).unwrap())
+                .unwrap(),
+            req_pin_text
+        );
+
+        // Multi-region capture paths created within the same millisecond must never collide
+        let p1 = crate::bridge::build_capture_path(&dir.display().to_string(), "dangbei_capture", "png").unwrap();
+        let p2 = crate::bridge::build_capture_path(&dir.display().to_string(), "dangbei_capture", "png").unwrap();
+        assert_ne!(p1, p2);
 
         let ok_resp = ControlResponse::ok(serde_json::json!({"ping": true}));
         let err_resp = ControlResponse::err("boom");
@@ -485,6 +547,8 @@ mod tests {
             provider_used: "free".to_owned(),
             image_path: "last_capture.png".to_owned(),
             lines: Vec::new(),
+            qr_codes: Vec::new(),
+            latex_formula: String::new(),
             elapsed_ms: 12,
         };
         rec.save_atomic(&ocr_path).unwrap();

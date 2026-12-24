@@ -58,6 +58,12 @@ fn short_action_label(id: &str) -> &str {
         "screenshot_ocr" => "截图OCR",
         "screenshot_translate" => "截图翻译",
         "pin_capture" => "置顶贴图",
+        "screenshot_repeat_last" => "重复截图",
+        "screenshot_delayed" => "延时截图",
+        "screenshot_scroll" => "滚动长图",
+        "pin_clipboard" => "贴剪贴板",
+        "selection_translate" => "划词翻译",
+        "record_gif" => "录GIF",
         "wetype_phrases" => "微信常用词",
         "wetype_clipboard" => "微信剪贴板",
         "win_clipboard" => "剪贴板",
@@ -534,6 +540,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                 if ui.add(tonal_button("截图翻译")).clicked() {
                     apply_gesture_action(state, btn_def.id, "single", "screenshot_translate");
                 }
+                if ui.add(tonal_button("划词翻译")).clicked() {
+                    apply_gesture_action(state, btn_def.id, "single", "selection_translate");
+                }
+                if ui.add(tonal_button("滚动长图")).clicked() {
+                    apply_gesture_action(state, btn_def.id, "single", "screenshot_scroll");
+                }
+                if ui.add(tonal_button("录 GIF")).clicked() {
+                    apply_gesture_action(state, btn_def.id, "single", "record_gif");
+                }
                 if ui.add(tonal_button("置顶贴图")).clicked() {
                     apply_gesture_action(state, btn_def.id, "single", "pin_capture");
                 }
@@ -586,9 +601,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                 ui.label(RichText::new("快捷套件指令：").strong().color(ACCENT_CYAN));
                 for (aid, lbl) in [
                     ("screenshot_region", "区域截图"),
+                    ("screenshot_repeat_last", "重复上次"),
+                    ("screenshot_delayed", "延时截图"),
+                    ("screenshot_scroll", "滚动长图"),
                     ("screenshot_ocr", "截图 OCR"),
                     ("screenshot_translate", "截图翻译"),
+                    ("selection_translate", "划词翻译"),
                     ("pin_capture", "置顶贴图"),
+                    ("pin_clipboard", "贴剪贴板"),
+                    ("record_gif", "录 GIF"),
                     ("none", "清除 / 不映射"),
                 ] {
                     let is_cur = current_action == aid;

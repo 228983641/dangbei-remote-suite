@@ -2,8 +2,10 @@ pub mod annotate;
 pub mod clipboard;
 pub mod dxgi;
 pub mod gdi;
+pub mod gif_recorder;
 pub mod overlay;
 pub mod pin_window;
+pub mod scroll_capture;
 pub mod window_snap;
 
 use std::io::Cursor;
@@ -21,8 +23,21 @@ pub use clipboard::{
 };
 pub use dxgi::capture_virtual_screen_dxgi;
 pub use gdi::capture_virtual_screen_gdi;
-pub use overlay::{OverlayAction, OverlayResult, run_selection_overlay, run_selection_overlay_with_capture};
-pub use pin_window::{PinHandle, spawn_pin_window, spawn_pin_window_at};
+pub use gif_recorder::{
+    encode_rgba_frames_to_gif, run_region_gif_recorder, save_rgba_frames_to_gif,
+};
+pub use overlay::{
+    OverlayAction, OverlayResult, PALETTE_COLORS, ToolMode, measure_ruler,
+    run_selection_overlay, run_selection_overlay_with_capture,
+};
+pub use pin_window::{
+    PinAnnotateTool, PinCallbacks, PinHandle, nudge_delta_for_key, opacity_for_digit_key,
+    spawn_pin_from_clipboard, spawn_pin_from_file, spawn_pin_window, spawn_pin_window_at,
+    spawn_pin_window_at_with_callbacks, spawn_pin_window_with_callbacks,
+};
+pub use scroll_capture::{
+    find_vertical_overlap, frames_nearly_identical, run_scroll_capture, stitch_vertical_frames,
+};
 pub use window_snap::{WindowRect, enumerate_snap_windows, find_window_at, find_window_at_in};
 
 /// Rectangle in virtual-screen physical pixel coordinates.
@@ -269,6 +284,132 @@ pub fn capture_region(rect: ScreenRect) -> Result<CapturedImage> {
     }
 }
 
+/// Render a clean text note card onto an RGBA `CapturedImage` (using Win32 GDI `DrawTextW` so
+/// Chinese/Unicode text renders crisply) for pinning OCR/translation text on screen (D1).
+pub fn render_text_card(text: &str) -> Result<CapturedImage> {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+        CreateSolidBrush, DIB_RGB_COLORS, DT_LEFT, DT_WORDBREAK, DeleteDC, DeleteObject,
+        DrawTextW, FillRect, GdiFlush, HGDIOBJ, SelectObject, SetBkMode, SetTextColor,
+        TRANSPARENT,
+    };
+    use windows::core::w;
+
+    let display = if text.trim().is_empty() {
+        "(空文本)"
+    } else {
+        text.trim()
+    };
+    let line_est = (display.lines().count().max(1) + display.chars().count() / 36).clamp(2, 24);
+    let width = 440u32;
+    let height = ((line_est as u32) * 24 + 36).clamp(96, 620);
+
+    let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        bail!("CreateCompatibleDC failed for text card");
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [Default::default(); 1],
+    };
+
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hbm = unsafe { CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }?;
+    if hbm.is_invalid() || bits.is_null() {
+        unsafe {
+            let _ = DeleteDC(dc);
+        }
+        bail!("CreateDIBSection failed for text card");
+    }
+
+    let prev_bmp = unsafe { SelectObject(dc, HGDIOBJ(hbm.0)) };
+    let font = unsafe {
+        CreateFontW(
+            18,
+            0,
+            0,
+            0,
+            500,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            w!("Microsoft YaHei UI"),
+        )
+    };
+    let prev_font = if !font.is_invalid() {
+        unsafe { SelectObject(dc, HGDIOBJ(font.0)) }
+    } else {
+        HGDIOBJ::default()
+    };
+
+    let bg_rc = RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    };
+    let mut text_rc = RECT {
+        left: 16,
+        top: 14,
+        right: (width as i32) - 16,
+        bottom: (height as i32) - 14,
+    };
+    let mut wide: Vec<u16> = display.encode_utf16().collect();
+
+    unsafe {
+        let bg = CreateSolidBrush(COLORREF(0x00FFFBF7));
+        FillRect(dc, &bg_rc, bg);
+        let _ = DeleteObject(HGDIOBJ(bg.0));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0x00241F1B));
+        DrawTextW(dc, &mut wide, &mut text_rc, DT_LEFT | DT_WORDBREAK);
+        let _ = GdiFlush();
+    }
+
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let src = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
+    let mut rgba = Vec::with_capacity(byte_len);
+    for px in src.chunks_exact(4) {
+        rgba.push(px[2]);
+        rgba.push(px[1]);
+        rgba.push(px[0]);
+        rgba.push(255);
+    }
+
+    unsafe {
+        if !prev_font.is_invalid() {
+            SelectObject(dc, prev_font);
+        }
+        if !font.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+        SelectObject(dc, prev_bmp);
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
+        let _ = DeleteDC(dc);
+    }
+
+    CapturedImage::new(width, height, 140, 140, rgba)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +482,18 @@ mod tests {
         let reg = capture_region(rect).expect("capture region");
         assert_eq!(reg.width, rect.width() as u32);
         assert_eq!(reg.height, rect.height() as u32);
+    }
+
+    #[test]
+    fn test_render_text_card_for_pin_text() {
+        let card = render_text_card("Hello 当贝 v2.1.0\nSecond line").expect("render_text_card");
+        assert_eq!(card.width, 440);
+        assert!(card.height >= 96);
+        // Should contain both background pixels and rendered dark glyph pixels
+        let has_dark = card
+            .rgba
+            .chunks_exact(4)
+            .any(|px| px[0] < 100 && px[1] < 100 && px[2] < 100);
+        assert!(has_dark, "expected rendered dark text pixels in text card");
     }
 }

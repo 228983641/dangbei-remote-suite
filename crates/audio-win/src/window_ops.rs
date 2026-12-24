@@ -27,6 +27,12 @@ pub enum SuiteAction {
     ScreenshotOcr,
     ScreenshotTranslate,
     PinCapture,
+    ScreenshotRepeatLast,
+    ScreenshotDelayed,
+    ScreenshotScroll,
+    PinClipboard,
+    SelectionTranslate,
+    RecordGif,
 }
 
 #[derive(Default)]
@@ -97,6 +103,12 @@ pub fn resolve_action_plan(action_id: &str) -> ActionPlan {
         "screenshot_ocr" => ActionPlan::Suite(SuiteAction::ScreenshotOcr),
         "screenshot_translate" => ActionPlan::Suite(SuiteAction::ScreenshotTranslate),
         "pin_capture" => ActionPlan::Suite(SuiteAction::PinCapture),
+        "screenshot_repeat_last" => ActionPlan::Suite(SuiteAction::ScreenshotRepeatLast),
+        "screenshot_delayed" => ActionPlan::Suite(SuiteAction::ScreenshotDelayed),
+        "screenshot_scroll" => ActionPlan::Suite(SuiteAction::ScreenshotScroll),
+        "pin_clipboard" => ActionPlan::Suite(SuiteAction::PinClipboard),
+        "selection_translate" => ActionPlan::Suite(SuiteAction::SelectionTranslate),
+        "record_gif" => ActionPlan::Suite(SuiteAction::RecordGif),
         other => ActionPlan::CustomHotkey(other.to_owned()),
     }
 }
@@ -451,8 +463,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn all_32_catalog_actions_and_aliases_resolve_cleanly() {
-        assert_eq!(ACTION_CATALOG.len(), 32);
+    fn all_38_catalog_actions_and_aliases_resolve_cleanly() {
+        assert_eq!(ACTION_CATALOG.len(), 38);
         for def in ACTION_CATALOG {
             let plan = resolve_action_plan(def.id);
             if def.id == "none" {
@@ -482,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_action_dispatches_callbacks_and_all_4_suite_actions() {
+    fn execute_action_dispatches_callbacks_and_all_10_suite_actions() {
         let ime_hits = Arc::new(AtomicUsize::new(0));
         let auto_send_hits = Arc::new(AtomicUsize::new(0));
         let suite_log = Arc::new(Mutex::new(Vec::<SuiteAction>::new()));
@@ -517,6 +529,12 @@ mod tests {
         execute_action("screenshot_ocr", &callbacks);
         execute_action("screenshot_translate", &callbacks);
         execute_action("pin_capture", &callbacks);
+        execute_action("screenshot_repeat_last", &callbacks);
+        execute_action("screenshot_delayed", &callbacks);
+        execute_action("screenshot_scroll", &callbacks);
+        execute_action("pin_clipboard", &callbacks);
+        execute_action("selection_translate", &callbacks);
+        execute_action("record_gif", &callbacks);
 
         assert_eq!(ime_hits.load(Ordering::Relaxed), 1);
         assert_eq!(auto_send_hits.load(Ordering::Relaxed), 1);
@@ -527,6 +545,12 @@ mod tests {
                 SuiteAction::ScreenshotOcr,
                 SuiteAction::ScreenshotTranslate,
                 SuiteAction::PinCapture,
+                SuiteAction::ScreenshotRepeatLast,
+                SuiteAction::ScreenshotDelayed,
+                SuiteAction::ScreenshotScroll,
+                SuiteAction::PinClipboard,
+                SuiteAction::SelectionTranslate,
+                SuiteAction::RecordGif,
             ]
         );
     }

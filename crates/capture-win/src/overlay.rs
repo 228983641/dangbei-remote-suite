@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -6,30 +7,43 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, COLORONCOLOR,
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GdiFlush, GetDC, HBITMAP, HDC,
-    HFONT, HGDIOBJ, HPEN, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, ReleaseDC,
-    SRCCOPY, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
+    DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GdiFlush, GetDC, HBITMAP, HDC, HFONT,
+    HGDIOBJ, HPEN, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, ReleaseDC, SRCCOPY,
+    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_F3, VK_RETURN,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F3,
+    VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_CROSS, LoadCursorW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_CROSS, KillTimer, LoadCursorW,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-use crate::annotate::{Annotation, AnnotationStack, rasterize_annotation};
+use crate::annotate::{Annotation, AnnotationStack};
 use crate::window_snap::{WindowRect, enumerate_snap_windows, find_window_at_in};
 use crate::{CapturedImage, ScreenRect, capture_virtual_screen, clipboard, ensure_per_monitor_dpi_aware};
 
 static REGISTER_OVERLAY_CLASS: Once = Once::new();
 const OVERLAY_CLASS_NAME: PCWSTR = w!("DangbeiCaptureOverlayWindow");
+const TIMER_LASER_DECAY: usize = 201;
+
+pub const PALETTE_COLORS: [[u8; 4]; 8] = [
+    [239, 68, 68, 255],   // Red
+    [249, 115, 22, 255],  // Orange
+    [250, 204, 21, 255],  // Yellow
+    [34, 197, 94, 255],   // Green
+    [59, 130, 246, 255],  // Blue
+    [168, 85, 247, 255],  // Purple
+    [255, 255, 255, 255], // White
+    [17, 24, 39, 255],    // Dark Charcoal
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayAction {
@@ -46,18 +60,30 @@ pub struct OverlayResult {
     pub action: OverlayAction,
     pub region: ScreenRect,
     pub image: CapturedImage,
+    /// Additional regions captured when Multi-Region mode (A4) is used.
+    pub extra_regions: Vec<ScreenRect>,
+    /// Additional cropped images corresponding to `extra_regions`.
+    pub extra_images: Vec<CapturedImage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolMode {
     Select,
     Rect,
+    RoundedRect,
     Ellipse,
     Arrow,
+    CurvedArrow,
     Freehand,
     Highlight,
+    Spotlight,
     Mosaic,
+    GaussianBlur,
+    SolidRedact,
+    Text,
     StepBadge,
+    Ruler,
+    Laser,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +117,23 @@ enum DragState {
         start_x: i32,
         start_y: i32,
     },
+    MovingAnnotation {
+        idx: usize,
+        last_x: i32,
+        last_y: i32,
+    },
+    ResizingAnnotation {
+        idx: usize,
+        last_x: i32,
+        last_y: i32,
+    },
+    Measuring {
+        start_x: i32,
+        start_y: i32,
+        cur_x: i32,
+        cur_y: i32,
+    },
+    LaserDrawing,
 }
 
 struct ToolbarButton {
@@ -102,7 +145,12 @@ struct ToolbarButton {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolbarBtnId {
     Tool(ToolMode),
+    Color(usize),
+    Stroke(u32),
+    MultiToggle,
     Undo,
+    Redo,
+    DeleteAnn,
     Pin,
     Ocr,
     Translate,
@@ -164,22 +212,7 @@ impl GdiCache {
         let back_prev = unsafe { SelectObject(back_dc, HGDIOBJ(back_bmp.0)) };
 
         let font = unsafe {
-            CreateFontW(
-                14,
-                0,
-                0,
-                0,
-                500,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                w!("Segoe UI"),
-            )
+            CreateFontW(13, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"))
         };
 
         Ok(Self {
@@ -244,7 +277,7 @@ fn create_dib_from_rgba(
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: img.width as i32,
-            biHeight: -(img.height as i32), // top-down
+            biHeight: -(img.height as i32),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -271,9 +304,9 @@ fn create_dib_from_rgba(
     let dst = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, byte_len) };
     let scale = (brightness * 256.0).round() as u32;
     for (src_px, dst_px) in img.rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        dst_px[0] = ((src_px[2] as u32 * scale) >> 8) as u8; // B
-        dst_px[1] = ((src_px[1] as u32 * scale) >> 8) as u8; // G
-        dst_px[2] = ((src_px[0] as u32 * scale) >> 8) as u8; // R
+        dst_px[0] = ((src_px[2] as u32 * scale) >> 8) as u8;
+        dst_px[1] = ((src_px[1] as u32 * scale) >> 8) as u8;
+        dst_px[2] = ((src_px[0] as u32 * scale) >> 8) as u8;
         dst_px[3] = 255;
     }
 
@@ -287,12 +320,20 @@ struct OverlayState {
     snap_windows: Vec<WindowRect>,
     hovered_window: Option<ScreenRect>,
     selection: Option<ScreenRect>,
+    extra_selections: Vec<ScreenRect>,
+    multi_region_mode: bool,
     drag: DragState,
     tool: ToolMode,
+    active_color_idx: usize,
+    stroke_width: u32,
+    rounded_radius: u32,
     annotations: AnnotationStack,
+    selected_ann: Option<usize>,
+    active_text_input: Option<(i32, i32, String)>,
     freehand_pts: Vec<(i32, i32)>,
     preview_ann: Option<Annotation>,
     next_step_badge: u32,
+    laser_trail: Vec<(i32, i32, Instant)>,
     cursor_local: POINT,
     gdi: Option<GdiCache>,
     result_slot: Arc<Mutex<Option<OverlayResult>>>,
@@ -310,16 +351,28 @@ impl OverlayState {
             snap_windows,
             hovered_window: None,
             selection: None,
+            extra_selections: Vec::new(),
+            multi_region_mode: false,
             drag: DragState::None,
             tool: ToolMode::Select,
+            active_color_idx: 0,
+            stroke_width: 4,
+            rounded_radius: 10,
             annotations: AnnotationStack::new(),
+            selected_ann: None,
+            active_text_input: None,
             freehand_pts: Vec::new(),
             preview_ann: None,
             next_step_badge: 1,
+            laser_trail: Vec::new(),
             cursor_local: POINT { x: 0, y: 0 },
             gdi: None,
             result_slot,
         }
+    }
+
+    fn active_color(&self) -> [u8; 4] {
+        PALETTE_COLORS[self.active_color_idx % PALETTE_COLORS.len()]
     }
 
     fn local_to_screen_rect(&self, local: ScreenRect) -> ScreenRect {
@@ -346,18 +399,32 @@ impl OverlayState {
         self.selection.or(self.hovered_window)
     }
 
+    fn commit_active_text(&mut self) {
+        if let Some((x, y, text)) = self.active_text_input.take() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                self.annotations.push(Annotation::Text {
+                    x,
+                    y,
+                    font_size: (self.stroke_width * 5).clamp(14, 36),
+                    color: self.active_color(),
+                    text: trimmed.to_owned(),
+                });
+                self.rebuild_annotated_surface();
+            }
+        }
+    }
+
     fn rebuild_annotated_surface(&mut self) {
         if self.annotations.is_empty() && self.preview_ann.is_none() {
             self.annotated_cache = None;
         } else {
-            let mut img = self.annotations.render_onto(&self.captured);
-            if let Some(prev) = &self.preview_ann {
-                rasterize_annotation(&mut img, prev);
-            }
+            let img = self
+                .annotations
+                .render_onto_with_preview(&self.captured, self.preview_ann.as_ref());
             self.annotated_cache = Some(img);
         }
 
-        // Update bright_dc CreateDIBSection backing buffer directly (no SetDIBits while selected).
         if let Some(gdi) = &self.gdi
             && !gdi.bright_bits.is_null()
         {
@@ -367,9 +434,9 @@ impl OverlayState {
                     let _ = GdiFlush();
                     let dst = std::slice::from_raw_parts_mut(gdi.bright_bits, gdi.bright_len);
                     for (src_px, dst_px) in src.rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                        dst_px[0] = src_px[2]; // B
-                        dst_px[1] = src_px[1]; // G
-                        dst_px[2] = src_px[0]; // R
+                        dst_px[0] = src_px[2];
+                        dst_px[1] = src_px[1];
+                        dst_px[2] = src_px[0];
                         dst_px[3] = 255;
                     }
                 }
@@ -378,6 +445,7 @@ impl OverlayState {
     }
 
     fn finalize_action(&mut self, action: OverlayAction) -> bool {
+        self.commit_active_text();
         if action == OverlayAction::Cancel {
             if let Ok(mut slot) = self.result_slot.lock() {
                 *slot = None;
@@ -397,12 +465,28 @@ impl OverlayState {
         } else {
             self.annotations.render_onto(&self.captured)
         };
+
+        let mut extra_regions = Vec::new();
+        let mut extra_images = Vec::new();
+        for &er in &self.extra_selections {
+            let en = er.normalized();
+            if en.width() >= 2 && en.height() >= 2 {
+                let scr_er = self.local_to_screen_rect(en);
+                if let Ok(cropped) = base.crop(scr_er) {
+                    extra_regions.push(scr_er);
+                    extra_images.push(cropped);
+                }
+            }
+        }
+
         if let Ok(cropped) = base.crop(screen_sel) {
             if let Ok(mut slot) = self.result_slot.lock() {
                 *slot = Some(OverlayResult {
                     action,
                     region: screen_sel,
                     image: cropped,
+                    extra_regions,
+                    extra_images,
                 });
             }
             return true;
@@ -411,61 +495,98 @@ impl OverlayState {
     }
 
     fn toolbar_buttons(&self, sel: ScreenRect) -> Vec<ToolbarButton> {
-        let specs: &[(ToolbarBtnId, &str, i32)] = &[
-            (ToolbarBtnId::Tool(ToolMode::Rect), "1:Rect", 46),
-            (ToolbarBtnId::Tool(ToolMode::Ellipse), "2:Oval", 46),
-            (ToolbarBtnId::Tool(ToolMode::Arrow), "3:Arr", 44),
-            (ToolbarBtnId::Tool(ToolMode::Freehand), "4:Pen", 44),
-            (ToolbarBtnId::Tool(ToolMode::Highlight), "5:Hi", 38),
-            (ToolbarBtnId::Tool(ToolMode::Mosaic), "6:Mos", 44),
-            (ToolbarBtnId::Undo, "Undo", 42),
-            (ToolbarBtnId::Pin, "Pin", 36),
-            (ToolbarBtnId::Ocr, "OCR", 38),
-            (ToolbarBtnId::Translate, "Trans", 44),
-            (ToolbarBtnId::Save, "Save", 40),
-            (ToolbarBtnId::Copy, "Copy", 42),
-            (ToolbarBtnId::Cancel, "X", 26),
+        let row1: &[(ToolbarBtnId, &str, i32)] = &[
+            (ToolbarBtnId::Tool(ToolMode::Select), "Sel", 30),
+            (ToolbarBtnId::Tool(ToolMode::Rect), "Rect", 36),
+            (ToolbarBtnId::Tool(ToolMode::RoundedRect), "RRect", 42),
+            (ToolbarBtnId::Tool(ToolMode::Ellipse), "Oval", 36),
+            (ToolbarBtnId::Tool(ToolMode::Arrow), "Arr", 32),
+            (ToolbarBtnId::Tool(ToolMode::CurvedArrow), "CArr", 38),
+            (ToolbarBtnId::Tool(ToolMode::Freehand), "Pen", 32),
+            (ToolbarBtnId::Tool(ToolMode::Highlight), "Hi", 26),
+            (ToolbarBtnId::Tool(ToolMode::Spotlight), "Spot", 36),
+            (ToolbarBtnId::Tool(ToolMode::Mosaic), "Mos", 34),
+            (ToolbarBtnId::Tool(ToolMode::GaussianBlur), "Blur", 34),
+            (ToolbarBtnId::Tool(ToolMode::SolidRedact), "Mask", 38),
+            (ToolbarBtnId::Tool(ToolMode::Text), "Txt", 30),
+            (ToolbarBtnId::Tool(ToolMode::StepBadge), "123", 32),
+            (ToolbarBtnId::Tool(ToolMode::Ruler), "Rul", 30),
+            (ToolbarBtnId::Tool(ToolMode::Laser), "Las", 30),
         ];
+
+        let mut row2: Vec<(ToolbarBtnId, &str, i32)> = Vec::with_capacity(24);
+        for ci in 0..PALETTE_COLORS.len() {
+            row2.push((ToolbarBtnId::Color(ci), "", 18));
+        }
+        row2.push((ToolbarBtnId::Stroke(2), "S", 20));
+        row2.push((ToolbarBtnId::Stroke(4), "M", 20));
+        row2.push((ToolbarBtnId::Stroke(7), "L", 20));
+        row2.push((ToolbarBtnId::MultiToggle, "Multi", 40));
+        row2.push((ToolbarBtnId::Undo, "Undo", 38));
+        row2.push((ToolbarBtnId::Redo, "Redo", 38));
+        row2.push((ToolbarBtnId::DeleteAnn, "Del", 30));
+        row2.push((ToolbarBtnId::Pin, "Pin", 32));
+        row2.push((ToolbarBtnId::Ocr, "OCR", 34));
+        row2.push((ToolbarBtnId::Translate, "Trans", 42));
+        row2.push((ToolbarBtnId::Save, "Save", 36));
+        row2.push((ToolbarBtnId::Copy, "Copy", 38));
+        row2.push((ToolbarBtnId::Cancel, "X", 22));
 
         let bar_h = 28;
         let max_w = self.captured.width as i32;
         let max_h = self.captured.height as i32;
-        let total_w: i32 = specs.iter().map(|s| s.2 + 4).sum::<i32>() + 4;
-        let eff_w = total_w.min((max_w - 8).max(80));
+        let row1_w: i32 = row1.iter().map(|s| s.2 + 3).sum::<i32>() + 6;
+        let row2_w: i32 = row2.iter().map(|s| s.2 + 3).sum::<i32>() + 6;
+        let eff_w = row1_w.max(row2_w).min((max_w - 8).max(80));
 
-        let mut x0 = (sel.right - eff_w).max(8);
+        let mut x0 = (sel.right - eff_w).max(4);
         if x0 + eff_w > max_w - 4 {
             x0 = (max_w - eff_w - 4).max(4);
         }
-        let row_count = if total_w <= eff_w { 1 } else { 2 };
-        let total_bar_h = bar_h * row_count;
+
+        // Estimate wrapped height
+        let total_bar_h = bar_h * 2 + 4;
         let mut y0 = sel.bottom + 8;
         if y0 + total_bar_h > max_h - 4 {
             y0 = (sel.top - total_bar_h - 8).max(4);
         }
 
-        let mut btns = Vec::with_capacity(specs.len());
-        let mut cx = x0 + 4;
+        let mut btns = Vec::with_capacity(row1.len() + row2.len());
         let mut cy = y0;
-        for &(id, label, w) in specs {
-            if cx + w + 4 > x0 + eff_w && cx > x0 + 4 {
-                cx = x0 + 4;
-                cy += bar_h;
+        for row_spec in [row1, row2.as_slice()] {
+            let mut cx = x0 + 4;
+            for &(id, label, w) in row_spec {
+                if cx + w + 3 > x0 + eff_w && cx > x0 + 4 {
+                    cx = x0 + 4;
+                    cy += bar_h;
+                }
+                let r_right = (cx + w).min(max_w - 4);
+                let r_bottom = (cy + bar_h - 3).min(max_h - 4);
+                let r_top = (cy + 3).min(r_bottom);
+                btns.push(ToolbarButton {
+                    id,
+                    label,
+                    rect: RECT {
+                        left: cx,
+                        top: r_top,
+                        right: r_right,
+                        bottom: r_bottom,
+                    },
+                });
+                cx += w + 3;
             }
-            btns.push(ToolbarButton {
-                id,
-                label,
-                rect: RECT {
-                    left: cx,
-                    top: cy + 3,
-                    right: (cx + w).min(max_w - 4),
-                    bottom: cy + bar_h - 3,
-                },
-            });
-            cx += w + 4;
+            cy += bar_h;
         }
         btns
     }
+}
+
+/// Measure Euclidean pixel distance and `(dx, dy)` for the Pixel Ruler (B7).
+pub fn measure_ruler(x1: i32, y1: i32, x2: i32, y2: i32) -> (i32, i32, f32) {
+    let w = (x2 - x1).abs();
+    let h = (y2 - y1).abs();
+    let dist = ((w as f32).powi(2) + (h as f32).powi(2)).sqrt();
+    (w, h, dist)
 }
 
 /// Capture the virtual screen and open the interactive native selection overlay.
@@ -650,6 +771,7 @@ fn apply_resize(
     r.normalized()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_drag_annotation(
     tool: ToolMode,
     x1: i32,
@@ -658,68 +780,129 @@ fn build_drag_annotation(
     y2: i32,
     freehand_pts: &[(i32, i32)],
     step_num: u32,
+    color: [u8; 4],
+    stroke_width: u32,
+    rounded_radius: u32,
 ) -> Option<Annotation> {
     let min_x = x1.min(x2);
     let min_y = y1.min(y2);
     let w = (x2 - x1).abs();
     let h = (y2 - y1).abs();
     match tool {
-        ToolMode::Select => None,
+        ToolMode::Select | ToolMode::Text | ToolMode::Ruler | ToolMode::Laser => None,
         ToolMode::Rect => Some(Annotation::Rect {
             x: min_x,
             y: min_y,
             w,
             h,
-            stroke_width: 3,
-            color: [239, 68, 68, 255],
+            stroke_width,
+            color,
+        }),
+        ToolMode::RoundedRect => Some(Annotation::RoundedRect {
+            x: min_x,
+            y: min_y,
+            w,
+            h,
+            radius: rounded_radius,
+            stroke_width,
+            color,
         }),
         ToolMode::Ellipse => Some(Annotation::Ellipse {
             cx: (x1 + x2) / 2,
             cy: (y1 + y2) / 2,
             rx: (w / 2).max(1),
             ry: (h / 2).max(1),
-            stroke_width: 3,
-            color: [239, 68, 68, 255],
+            stroke_width,
+            color,
         }),
         ToolMode::Arrow => Some(Annotation::Arrow {
             x1,
             y1,
             x2,
             y2,
-            stroke_width: 3,
-            color: [239, 68, 68, 255],
+            stroke_width,
+            color,
         }),
+        ToolMode::CurvedArrow => {
+            let mx = (x1 + x2) / 2;
+            let my = (y1 + y2) / 2;
+            let dx = (x2 - x1) as f32;
+            let dy = (y2 - y1) as f32;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let bend = (len * 0.28).clamp(16.0, 90.0);
+            let cx = (mx as f32 - (dy / len) * bend).round() as i32;
+            let cy = (my as f32 + (dx / len) * bend).round() as i32;
+            Some(Annotation::CurvedArrow {
+                x1,
+                y1,
+                cx,
+                cy,
+                x2,
+                y2,
+                stroke_width,
+                color,
+            })
+        }
         ToolMode::Freehand => Some(Annotation::Freehand {
             points: freehand_pts.to_vec(),
-            stroke_width: 3,
-            color: [239, 68, 68, 255],
+            stroke_width,
+            color,
         }),
-        ToolMode::Highlight => Some(Annotation::Highlight {
+        ToolMode::Highlight => {
+            let mut hi_col = color;
+            hi_col[3] = 105;
+            Some(Annotation::Highlight {
+                x: min_x,
+                y: min_y,
+                w,
+                h,
+                color: hi_col,
+            })
+        }
+        ToolMode::Spotlight => Some(Annotation::Spotlight {
             x: min_x,
             y: min_y,
             w,
             h,
-            color: [250, 204, 21, 110],
+            dim_alpha: 155,
         }),
         ToolMode::Mosaic => Some(Annotation::Mosaic {
             x: min_x,
             y: min_y,
             w,
             h,
-            block_size: 10,
+            block_size: (stroke_width * 3).clamp(8, 24),
+        }),
+        ToolMode::GaussianBlur => Some(Annotation::GaussianBlur {
+            x: min_x,
+            y: min_y,
+            w,
+            h,
+            radius: (stroke_width * 2).clamp(4, 16),
+        }),
+        ToolMode::SolidRedact => Some(Annotation::SolidRedact {
+            x: min_x,
+            y: min_y,
+            w,
+            h,
+            color,
         }),
         ToolMode::StepBadge => Some(Annotation::StepBadge {
             cx: x2,
             cy: y2,
-            radius: 13,
+            radius: (10 + stroke_width).clamp(12, 20),
             number: step_num,
-            color: [239, 68, 68, 255],
+            color,
         }),
     }
 }
 
 pub fn format_pixel_hex(rgba: [u8; 4]) -> String {
     format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2])
+}
+
+fn rgba_to_colorref(c: [u8; 4]) -> COLORREF {
+    COLORREF((c[0] as u32) | ((c[1] as u32) << 8) | ((c[2] as u32) << 16))
 }
 
 unsafe extern "system" fn overlay_wnd_proc(
@@ -734,6 +917,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             let ptr = cs.lpCreateParams as *mut OverlayState;
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+                let _ = SetTimer(hwnd, TIMER_LASER_DECAY, 30, None);
             }
             if !ptr.is_null() {
                 let state = unsafe { &mut *ptr };
@@ -760,6 +944,21 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => {
+            if wparam.0 == TIMER_LASER_DECAY
+                && let Some(state) = unsafe { get_overlay_state(hwnd) }
+                && !state.laser_trail.is_empty()
+            {
+                let now = Instant::now();
+                state
+                    .laser_trail
+                    .retain(|(_, _, ts)| now.duration_since(*ts) < Duration::from_millis(600));
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -778,7 +977,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let pt = lparam_point(lparam);
                 state.cursor_local = pt;
 
-                // Check toolbar button click first if a selection exists.
+                // Check toolbar click first
                 if let Some(sel) = state.selection {
                     for btn in state.toolbar_buttons(sel) {
                         if pt.x >= btn.rect.left
@@ -786,9 +985,34 @@ unsafe extern "system" fn overlay_wnd_proc(
                             && pt.y >= btn.rect.top
                             && pt.y < btn.rect.bottom
                         {
+                            state.commit_active_text();
                             match btn.id {
                                 ToolbarBtnId::Tool(t) => {
                                     state.tool = if state.tool == t { ToolMode::Select } else { t };
+                                    if state.tool != ToolMode::Select {
+                                        state.selected_ann = None;
+                                    }
+                                    unsafe {
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                    return LRESULT(0);
+                                }
+                                ToolbarBtnId::Color(ci) => {
+                                    state.active_color_idx = ci;
+                                    unsafe {
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                    return LRESULT(0);
+                                }
+                                ToolbarBtnId::Stroke(sw) => {
+                                    state.stroke_width = sw;
+                                    unsafe {
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                    return LRESULT(0);
+                                }
+                                ToolbarBtnId::MultiToggle => {
+                                    state.multi_region_mode = !state.multi_region_mode;
                                     unsafe {
                                         let _ = InvalidateRect(hwnd, None, false);
                                     }
@@ -796,7 +1020,27 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 }
                                 ToolbarBtnId::Undo => {
                                     state.annotations.undo();
+                                    state.selected_ann = None;
                                     state.rebuild_annotated_surface();
+                                    unsafe {
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                    return LRESULT(0);
+                                }
+                                ToolbarBtnId::Redo => {
+                                    state.annotations.redo();
+                                    state.selected_ann = None;
+                                    state.rebuild_annotated_surface();
+                                    unsafe {
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                    return LRESULT(0);
+                                }
+                                ToolbarBtnId::DeleteAnn => {
+                                    if let Some(idx) = state.selected_ann.take() {
+                                        state.annotations.remove_item(idx);
+                                        state.rebuild_annotated_surface();
+                                    }
                                     unsafe {
                                         let _ = InvalidateRect(hwnd, None, false);
                                     }
@@ -854,12 +1098,51 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                 }
 
+                state.commit_active_text();
                 unsafe {
                     SetCapture(hwnd);
                 }
 
+                let ctrl_down =
+                    (unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
+
+                // B7: Ruler & Laser work anywhere on the overlay
+                if state.tool == ToolMode::Ruler {
+                    state.drag = DragState::Measuring {
+                        start_x: pt.x,
+                        start_y: pt.y,
+                        cur_x: pt.x,
+                        cur_y: pt.y,
+                    };
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
+                if state.tool == ToolMode::Laser {
+                    state.laser_trail.push((pt.x, pt.y, Instant::now()));
+                    state.drag = DragState::LaserDrawing;
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
+
                 if let Some(sel) = state.selection {
-                    if state.tool != ToolMode::Select && sel.contains(pt.x, pt.y) {
+                    // A4: Multi-Region mode (toggle or hold Ctrl outside selection)
+                    if (state.multi_region_mode || ctrl_down) && !sel.contains(pt.x, pt.y) {
+                        if sel.width() >= 2 && sel.height() >= 2 {
+                            state.extra_selections.push(sel);
+                        }
+                        state.selection = Some(ScreenRect::new(pt.x, pt.y, pt.x, pt.y));
+                        state.drag = DragState::Selecting {
+                            start_x: pt.x,
+                            start_y: pt.y,
+                        };
+                    } else if state.tool == ToolMode::Text && sel.contains(pt.x, pt.y) {
+                        state.active_text_input = Some((pt.x, pt.y, String::new()));
+                        state.drag = DragState::None;
+                    } else if state.tool != ToolMode::Select && sel.contains(pt.x, pt.y) {
                         if state.tool == ToolMode::StepBadge {
                             if let Some(ann) = build_drag_annotation(
                                 ToolMode::StepBadge,
@@ -869,6 +1152,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 pt.y,
                                 &[],
                                 state.next_step_badge,
+                                state.active_color(),
+                                state.stroke_width,
+                                state.rounded_radius,
                             ) {
                                 state.next_step_badge += 1;
                                 state.annotations.push(ann);
@@ -886,9 +1172,36 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 start_y: pt.y,
                             };
                         }
+                    } else if state.tool == ToolMode::Select
+                        && let Some(idx) = state.selected_ann
+                        && let Some(ann) = state.annotations.items().get(idx)
+                        && {
+                            let (_, _, r, b) = ann.bounding_box();
+                            (pt.x - r).abs() <= 7 && (pt.y - b).abs() <= 7
+                        }
+                    {
+                        // B6: Resize selected annotation via bottom-right handle
+                        state.drag = DragState::ResizingAnnotation {
+                            idx,
+                            last_x: pt.x,
+                            last_y: pt.y,
+                        };
+                    } else if state.tool == ToolMode::Select
+                        && sel.contains(pt.x, pt.y)
+                        && let Some(idx) = state.annotations.hit_test(pt.x, pt.y)
+                    {
+                        // B6: Select & drag existing annotation
+                        state.selected_ann = Some(idx);
+                        state.drag = DragState::MovingAnnotation {
+                            idx,
+                            last_x: pt.x,
+                            last_y: pt.y,
+                        };
                     } else if let Some(handle) = hit_test_handles(sel, pt.x, pt.y) {
+                        state.selected_ann = None;
                         state.drag = DragState::Resizing { handle, orig: sel };
                     } else if sel.contains(pt.x, pt.y) {
+                        state.selected_ann = None;
                         state.drag = DragState::Moving {
                             offset_x: pt.x - sel.left,
                             offset_y: pt.y - sel.top,
@@ -896,6 +1209,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                             height: sel.height(),
                         };
                     } else {
+                        state.selected_ann = None;
                         state.selection = Some(ScreenRect::new(pt.x, pt.y, pt.x, pt.y));
                         state.drag = DragState::Selecting {
                             start_x: pt.x,
@@ -933,8 +1247,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                     DragState::Selecting { start_x, start_y } => {
                         state.selection = Some(
-                            ScreenRect::new(start_x, start_y, pt.x.clamp(0, max_w), pt.y.clamp(0, max_h))
-                                .normalized(),
+                            ScreenRect::new(
+                                start_x,
+                                start_y,
+                                pt.x.clamp(0, max_w),
+                                pt.y.clamp(0, max_h),
+                            )
+                            .normalized(),
                         );
                     }
                     DragState::Moving {
@@ -948,7 +1267,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                         state.selection = Some(ScreenRect::from_xywh(nx, ny, width, height));
                     }
                     DragState::Resizing { handle, orig } => {
-                        state.selection = Some(apply_resize(orig, handle, pt.x, pt.y, max_w, max_h));
+                        state.selection =
+                            Some(apply_resize(orig, handle, pt.x, pt.y, max_w, max_h));
                     }
                     DragState::Annotating {
                         tool,
@@ -966,8 +1286,58 @@ unsafe extern "system" fn overlay_wnd_proc(
                             pt.y,
                             &state.freehand_pts,
                             state.next_step_badge,
+                            state.active_color(),
+                            state.stroke_width,
+                            state.rounded_radius,
                         );
                         state.rebuild_annotated_surface();
+                    }
+                    DragState::MovingAnnotation {
+                        idx,
+                        last_x,
+                        last_y,
+                    } => {
+                        let dx = pt.x - last_x;
+                        let dy = pt.y - last_y;
+                        if dx != 0 || dy != 0 {
+                            state.annotations.move_item(idx, dx, dy);
+                            state.drag = DragState::MovingAnnotation {
+                                idx,
+                                last_x: pt.x,
+                                last_y: pt.y,
+                            };
+                            state.rebuild_annotated_surface();
+                        }
+                    }
+                    DragState::ResizingAnnotation {
+                        idx,
+                        last_x,
+                        last_y,
+                    } => {
+                        let dx = pt.x - last_x;
+                        let dy = pt.y - last_y;
+                        if dx != 0 || dy != 0 {
+                            state.annotations.resize_item(idx, dx, dy);
+                            state.drag = DragState::ResizingAnnotation {
+                                idx,
+                                last_x: pt.x,
+                                last_y: pt.y,
+                            };
+                            state.rebuild_annotated_surface();
+                        }
+                    }
+                    DragState::Measuring {
+                        start_x, start_y, ..
+                    } => {
+                        state.drag = DragState::Measuring {
+                            start_x,
+                            start_y,
+                            cur_x: pt.x,
+                            cur_y: pt.y,
+                        };
+                    }
+                    DragState::LaserDrawing => {
+                        state.laser_trail.push((pt.x, pt.y, Instant::now()));
                     }
                 }
                 unsafe {
@@ -990,10 +1360,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                         let dx = (pt.x - start_x).abs();
                         let dy = (pt.y - start_y).abs();
                         if dx < 4 && dy < 4 {
-                            // Single click without drag snaps to hovered window if available.
                             state.selection = state.hovered_window;
                         } else {
-                            state.selection = Some(ScreenRect::new(start_x, start_y, pt.x, pt.y).normalized());
+                            state.selection =
+                                Some(ScreenRect::new(start_x, start_y, pt.x, pt.y).normalized());
                         }
                     }
                     DragState::Annotating {
@@ -1010,6 +1380,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                             pt.y,
                             &state.freehand_pts,
                             state.next_step_badge,
+                            state.active_color(),
+                            state.stroke_width,
+                            state.rounded_radius,
                         ) {
                             state.annotations.push(ann);
                         }
@@ -1044,10 +1417,48 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CHAR => {
+            if let Some(state) = unsafe { get_overlay_state(hwnd) }
+                && let Some((_, _, ref mut buf)) = state.active_text_input
+            {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if ch == '\r' || ch == '\n' {
+                        state.commit_active_text();
+                    } else if ch == '\x08' {
+                        buf.pop();
+                    } else if !ch.is_control() {
+                        buf.push(ch);
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                return LRESULT(0);
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             if let Some(state) = unsafe { get_overlay_state(hwnd) } {
                 let vk = wparam.0 as u16;
                 let ctrl = (unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
+
+                if state.active_text_input.is_some() {
+                    if vk == VK_ESCAPE.0 {
+                        state.active_text_input = None;
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return LRESULT(0);
+                    }
+                    if vk == VK_RETURN.0 {
+                        state.commit_active_text();
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return LRESULT(0);
+                    }
+                    return LRESULT(0);
+                }
 
                 if vk == VK_ESCAPE.0 {
                     let _ = state.finalize_action(OverlayAction::Cancel);
@@ -1055,6 +1466,16 @@ unsafe extern "system" fn overlay_wnd_proc(
                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
                     return LRESULT(0);
+                }
+                if vk == VK_DELETE.0 || vk == VK_BACK.0 {
+                    if let Some(idx) = state.selected_ann.take() {
+                        state.annotations.remove_item(idx);
+                        state.rebuild_annotated_surface();
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return LRESULT(0);
+                    }
                 }
                 if vk == VK_RETURN.0 {
                     if state.finalize_action(OverlayAction::Copy) {
@@ -1107,6 +1528,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 if ctrl && vk == b'Z' as u16 {
                     state.annotations.undo();
+                    state.selected_ann = None;
                     state.rebuild_annotated_surface();
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
@@ -1115,14 +1537,23 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 if ctrl && vk == b'Y' as u16 {
                     state.annotations.redo();
+                    state.selected_ann = None;
                     state.rebuild_annotated_surface();
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     return LRESULT(0);
                 }
+                // Adjust RoundedRect corner radius with '[' and ']' (VK_OEM_4 = 0xDB, VK_OEM_6 = 0xDD)
+                if vk == 0xDB {
+                    state.rounded_radius = state.rounded_radius.saturating_sub(2).max(2);
+                    return LRESULT(0);
+                }
+                if vk == 0xDD {
+                    state.rounded_radius = (state.rounded_radius + 2).min(48);
+                    return LRESULT(0);
+                }
 
-                // 1..6 (plus 0 = Select, 7 = StepBadge)
                 let next_tool = match vk {
                     x if x == b'0' as u16 => Some(ToolMode::Select),
                     x if x == b'1' as u16 => Some(ToolMode::Rect),
@@ -1132,6 +1563,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                     x if x == b'5' as u16 => Some(ToolMode::Highlight),
                     x if x == b'6' as u16 => Some(ToolMode::Mosaic),
                     x if x == b'7' as u16 => Some(ToolMode::StepBadge),
+                    x if x == b'8' as u16 => Some(ToolMode::GaussianBlur),
+                    x if x == b'9' as u16 => Some(ToolMode::Spotlight),
                     _ => None,
                 };
                 if let Some(t) = next_tool {
@@ -1146,6 +1579,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_CLOSE => {
             unsafe {
+                let _ = KillTimer(hwnd, TIMER_LASER_DECAY);
                 let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
@@ -1178,7 +1612,58 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
         // 1. Dimmed background
         let _ = BitBlt(back, 0, 0, w, h, gdi.dim_dc, 0, 0, SRCCOPY);
 
-        // 2. Crisp selected or hovered window region
+        // 1b. Extra multi-regions (A4)
+        for (i, er) in state.extra_selections.iter().enumerate() {
+            let norm = er.normalized();
+            if norm.width() > 0 && norm.height() > 0 {
+                let _ = BitBlt(
+                    back,
+                    norm.left,
+                    norm.top,
+                    norm.width(),
+                    norm.height(),
+                    gdi.bright_dc,
+                    norm.left,
+                    norm.top,
+                    SRCCOPY,
+                );
+                let pen: HPEN = CreatePen(PS_SOLID, 2, COLORREF(0x005EC522));
+                let prev_pen = SelectObject(back, HGDIOBJ(pen.0));
+                let null_brush = windows::Win32::Graphics::Gdi::GetStockObject(
+                    windows::Win32::Graphics::Gdi::NULL_BRUSH,
+                );
+                let prev_brush = SelectObject(back, null_brush);
+                let _ = windows::Win32::Graphics::Gdi::Rectangle(
+                    back,
+                    norm.left,
+                    norm.top,
+                    norm.right,
+                    norm.bottom,
+                );
+                SelectObject(back, prev_brush);
+                SelectObject(back, prev_pen);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+
+                let badge_rc = RECT {
+                    left: norm.left,
+                    top: (norm.top - 20).max(2),
+                    right: (norm.left + 32).min(w),
+                    bottom: (norm.top - 2).max(20),
+                };
+                let bg = CreateSolidBrush(COLORREF(0x00228833));
+                FillRect(back, &badge_rc, bg);
+                let _ = DeleteObject(HGDIOBJ(bg.0));
+                draw_label(
+                    back,
+                    gdi.font,
+                    &badge_rc,
+                    &format!("#{}", i + 1),
+                    COLORREF(0x00FFFFFF),
+                );
+            }
+        }
+
+        // 2. Primary selected or hovered window region
         if let Some(sel) = state.active_local_rect() {
             let norm = sel.normalized();
             if norm.width() > 0 && norm.height() > 0 {
@@ -1212,7 +1697,57 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                 SelectObject(back, prev_pen);
                 let _ = DeleteObject(HGDIOBJ(pen.0));
 
-                // 8 resize handles if explicit selection exists
+                // Highlight selected annotation bounding box + resize handle (B6)
+                if let Some(idx) = state.selected_ann
+                    && let Some(ann) = state.annotations.items().get(idx)
+                {
+                    let (al, at, ar, ab) = ann.bounding_box();
+                    let apen = CreatePen(PS_SOLID, 1, COLORREF(0x0000D7FF));
+                    let p_prev = SelectObject(back, HGDIOBJ(apen.0));
+                    let b_prev = SelectObject(back, null_brush);
+                    let _ = windows::Win32::Graphics::Gdi::Rectangle(
+                        back,
+                        al - 2,
+                        at - 2,
+                        ar + 2,
+                        ab + 2,
+                    );
+                    SelectObject(back, b_prev);
+                    SelectObject(back, p_prev);
+                    let _ = DeleteObject(HGDIOBJ(apen.0));
+
+                    let hbr = CreateSolidBrush(COLORREF(0x0000D7FF));
+                    let hrc = RECT {
+                        left: ar - 4,
+                        top: ab - 4,
+                        right: ar + 4,
+                        bottom: ab + 4,
+                    };
+                    FillRect(back, &hrc, hbr);
+                    let _ = DeleteObject(HGDIOBJ(hbr.0));
+                }
+
+                // Live text input preview (B4)
+                if let Some((tx, ty, ref text)) = state.active_text_input {
+                    let display = format!("{text}_");
+                    let trc = RECT {
+                        left: tx,
+                        top: ty,
+                        right: (tx + (display.len() as i32 * 9).max(60)).min(w - 4),
+                        bottom: (ty + 24).min(h - 4),
+                    };
+                    let tbg = CreateSolidBrush(COLORREF(0x0024201E));
+                    FillRect(back, &trc, tbg);
+                    let _ = DeleteObject(HGDIOBJ(tbg.0));
+                    draw_label(
+                        back,
+                        gdi.font,
+                        &trc,
+                        &display,
+                        rgba_to_colorref(state.active_color()),
+                    );
+                }
+
                 if state.selection.is_some() {
                     let hbrush = CreateSolidBrush(COLORREF(0x00FF901E));
                     let mx = (norm.left + norm.right) / 2;
@@ -1237,13 +1772,22 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                     }
                     let _ = DeleteObject(HGDIOBJ(hbrush.0));
 
-                    // Dimension badge above top-left
-                    let dim_text = format!("{} x {}", norm.width(), norm.height());
+                    // Dimension badge
+                    let dim_text = if state.extra_selections.is_empty() {
+                        format!("{} x {}", norm.width(), norm.height())
+                    } else {
+                        format!(
+                            "{} x {} (+{})",
+                            norm.width(),
+                            norm.height(),
+                            state.extra_selections.len()
+                        )
+                    };
                     let badge_y = (norm.top - 24).max(4);
                     let badge_rc = RECT {
                         left: norm.left,
                         top: badge_y,
-                        right: (norm.left + 96).min(w),
+                        right: (norm.left + 128).min(w),
                         bottom: badge_y + 20,
                     };
                     let bg = CreateSolidBrush(COLORREF(0x0024201E));
@@ -1251,7 +1795,7 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                     let _ = DeleteObject(HGDIOBJ(bg.0));
                     draw_label(back, gdi.font, &badge_rc, &dim_text, COLORREF(0x00FFFFFF));
 
-                    // Floating toolbar
+                    // M3 Floating Toolbar (B1)
                     let btns = state.toolbar_buttons(norm);
                     if !btns.is_empty() {
                         let min_l = btns.iter().map(|b| b.rect.left).min().unwrap();
@@ -1264,25 +1808,105 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                             right: max_r + 4,
                             bottom: max_b + 3,
                         };
-                        let bar_bg = CreateSolidBrush(COLORREF(0x002B2624));
+                        let bar_bg = CreateSolidBrush(COLORREF(0x00282320));
                         FillRect(back, &bar_rc, bar_bg);
                         let _ = DeleteObject(HGDIOBJ(bar_bg.0));
                     }
                     for btn in &btns {
-                        let active = matches!(btn.id, ToolbarBtnId::Tool(t) if t == state.tool);
-                        let btn_col = if active {
-                            COLORREF(0x00FF901E)
-                        } else if matches!(btn.id, ToolbarBtnId::Copy) {
-                            COLORREF(0x005E9C3C)
-                        } else {
-                            COLORREF(0x00403A36)
-                        };
-                        let b_brush = CreateSolidBrush(btn_col);
-                        let mut brc = btn.rect;
-                        FillRect(back, &brc, b_brush);
-                        let _ = DeleteObject(HGDIOBJ(b_brush.0));
-                        draw_label(back, gdi.font, &mut brc, btn.label, COLORREF(0x00FFFFFF));
+                        match btn.id {
+                            ToolbarBtnId::Color(ci) => {
+                                let c = PALETTE_COLORS[ci];
+                                let sw_brush = CreateSolidBrush(rgba_to_colorref(c));
+                                FillRect(back, &btn.rect, sw_brush);
+                                let _ = DeleteObject(HGDIOBJ(sw_brush.0));
+                                if ci == state.active_color_idx {
+                                    let pen = CreatePen(PS_SOLID, 2, COLORREF(0x00FFFFFF));
+                                    let pp = SelectObject(back, HGDIOBJ(pen.0));
+                                    let pb = SelectObject(back, null_brush);
+                                    let _ = windows::Win32::Graphics::Gdi::Rectangle(
+                                        back,
+                                        btn.rect.left,
+                                        btn.rect.top,
+                                        btn.rect.right,
+                                        btn.rect.bottom,
+                                    );
+                                    SelectObject(back, pb);
+                                    SelectObject(back, pp);
+                                    let _ = DeleteObject(HGDIOBJ(pen.0));
+                                }
+                            }
+                            _ => {
+                                let active = matches!(btn.id, ToolbarBtnId::Tool(t) if t == state.tool)
+                                    || matches!(btn.id, ToolbarBtnId::Stroke(s) if s == state.stroke_width)
+                                    || (btn.id == ToolbarBtnId::MultiToggle && state.multi_region_mode);
+                                let btn_col = if active {
+                                    COLORREF(0x00E8731A)
+                                } else if matches!(btn.id, ToolbarBtnId::Copy) {
+                                    COLORREF(0x005E9C3C)
+                                } else if matches!(btn.id, ToolbarBtnId::Cancel) {
+                                    COLORREF(0x003B33A8)
+                                } else {
+                                    COLORREF(0x003E3834)
+                                };
+                                let b_brush = CreateSolidBrush(btn_col);
+                                let mut brc = btn.rect;
+                                FillRect(back, &brc, b_brush);
+                                let _ = DeleteObject(HGDIOBJ(b_brush.0));
+                                draw_label(back, gdi.font, &mut brc, btn.label, COLORREF(0x00FFFFFF));
+                            }
+                        }
                     }
+                }
+            }
+        }
+
+        // B7: Pixel Ruler overlay (ephemeral)
+        if let DragState::Measuring {
+            start_x,
+            start_y,
+            cur_x,
+            cur_y,
+        } = state.drag
+        {
+            let pen = CreatePen(PS_SOLID, 2, COLORREF(0x0000D7FF));
+            let prev = SelectObject(back, HGDIOBJ(pen.0));
+            let _ = MoveToEx(back, start_x, start_y, None);
+            let _ = LineTo(back, cur_x, cur_y);
+            SelectObject(back, prev);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+
+            let (rw, rh, dist) = measure_ruler(start_x, start_y, cur_x, cur_y);
+            let txt = format!("{rw}x{rh} · {dist:.1}px");
+            let mx = ((start_x + cur_x) / 2).clamp(4, (w - 130).max(4));
+            let my = ((start_y + cur_y) / 2 - 22).clamp(4, (h - 24).max(4));
+            let rrc = RECT {
+                left: mx,
+                top: my,
+                right: (mx + 126).min(w - 4),
+                bottom: my + 20,
+            };
+            let bg = CreateSolidBrush(COLORREF(0x001E1E1E));
+            FillRect(back, &rrc, bg);
+            let _ = DeleteObject(HGDIOBJ(bg.0));
+            draw_label(back, gdi.font, &rrc, &txt, COLORREF(0x0000D7FF));
+        }
+
+        // B7: Fading Laser Pointer trail (ephemeral)
+        if state.laser_trail.len() >= 2 {
+            let now = Instant::now();
+            for win in state.laser_trail.windows(2) {
+                let age_ms = now.duration_since(win[1].2).as_millis() as f32;
+                let frac = (1.0 - age_ms / 600.0).clamp(0.0, 1.0);
+                if frac > 0.05 {
+                    let thick = (frac * 5.0).ceil() as i32;
+                    let r = (255.0 * frac) as u32;
+                    let g = (60.0 * frac) as u32;
+                    let pen = CreatePen(PS_SOLID, thick.max(1), COLORREF(r | (g << 8)));
+                    let prev = SelectObject(back, HGDIOBJ(pen.0));
+                    let _ = MoveToEx(back, win[0].0, win[0].1, None);
+                    let _ = LineTo(back, win[1].0, win[1].1);
+                    SelectObject(back, prev);
+                    let _ = DeleteObject(HGDIOBJ(pen.0));
                 }
             }
         }
@@ -1291,7 +1915,8 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
         if matches!(
             state.drag,
             DragState::None | DragState::Selecting { .. } | DragState::Resizing { .. }
-        ) {
+        ) && state.active_text_input.is_none()
+        {
             draw_magnifier(back, gdi, state, w, h);
         }
 
@@ -1312,7 +1937,7 @@ unsafe fn draw_magnifier(
 
     let sample_size = 25;
     let half = sample_size / 2;
-    let mag_size = sample_size * 4; // 4x zoom = 100x100
+    let mag_size = sample_size * 4;
     let box_w = mag_size.max(148);
     let box_h = mag_size + 42;
 
@@ -1352,7 +1977,6 @@ unsafe fn draw_magnifier(
             SRCCOPY,
         );
 
-        // Crosshair at magnifier center
         let pen = CreatePen(PS_SOLID, 1, COLORREF(0x0000D7FF));
         let prev = SelectObject(back, HGDIOBJ(pen.0));
         let _ = MoveToEx(back, mag_x, my + mag_size / 2, None);
@@ -1421,7 +2045,7 @@ mod tests {
 
     #[test]
     fn test_overlay_state_geometry_tools_and_finalize() {
-        let img = CapturedImage::from_solid(400, 300, -400, 0, [50, 100, 150, 255]).unwrap();
+        let img = CapturedImage::from_solid(640, 360, -640, 0, [50, 100, 150, 255]).unwrap();
         let slot = Arc::new(Mutex::new(None));
         let mut st = OverlayState::new(img, Vec::new(), Arc::clone(&slot));
 
@@ -1429,30 +2053,52 @@ mod tests {
         assert_eq!(hit_test_handles(st.selection.unwrap(), 20, 30), Some(ResizeHandle::Nw));
         assert_eq!(hit_test_handles(st.selection.unwrap(), 120, 130), Some(ResizeHandle::Se));
 
-        let resized = apply_resize(st.selection.unwrap(), ResizeHandle::Se, 220, 180, 400, 300);
+        let resized = apply_resize(st.selection.unwrap(), ResizeHandle::Se, 220, 180, 640, 360);
         assert_eq!(resized, ScreenRect::new(20, 30, 220, 180));
         st.selection = Some(resized);
 
+        // Add multi-region extra selection (A4)
+        st.extra_selections.push(ScreenRect::new(300, 40, 400, 140));
+
         // Add annotation in overlay-local coordinates and finalize
-        let ann = build_drag_annotation(ToolMode::Rect, 30, 40, 80, 90, &[], 1).unwrap();
+        let ann = build_drag_annotation(
+            ToolMode::Rect,
+            30,
+            40,
+            80,
+            90,
+            &[],
+            1,
+            PALETTE_COLORS[0],
+            3,
+            10,
+        )
+        .unwrap();
         st.annotations.push(ann);
         assert!(st.finalize_action(OverlayAction::Pin));
 
         let out = slot.lock().unwrap().take().expect("overlay result");
         assert_eq!(out.action, OverlayAction::Pin);
-        assert_eq!(out.region, ScreenRect::new(-380, 30, -180, 180));
+        assert_eq!(out.region, ScreenRect::new(-620, 30, -420, 180));
         assert_eq!(out.image.width, 200);
         assert_eq!(out.image.height, 150);
-        // Rect border at local (30, 40) -> cropped (10, 10)
+        assert_eq!(out.extra_regions.len(), 1);
+        assert_eq!(out.extra_images.len(), 1);
+        assert_eq!(out.extra_images[0].width, 100);
         assert_eq!(out.image.pixel_rgba(10, 10), Some([239, 68, 68, 255]));
         assert_eq!(format_pixel_hex([255, 16, 0, 255]), "#FF1000");
 
-        // Toolbar buttons are positioned inside image bounds and Cancel clears result
+        // B7 Ruler measurement
+        let (rw, rh, dist) = measure_ruler(10, 20, 13, 24);
+        assert_eq!((rw, rh), (3, 4));
+        assert!((dist - 5.0).abs() < 1e-4);
+
+        // B1 Toolbar buttons (tools + palette + strokes + actions) stay inside image bounds
         let btns = st.toolbar_buttons(resized);
-        assert!(btns.len() >= 12);
+        assert!(btns.len() >= 30);
         for b in &btns {
-            assert!(b.rect.left >= 0 && b.rect.right <= 400);
-            assert!(b.rect.top >= 0 && b.rect.bottom <= 300);
+            assert!(b.rect.left >= 0 && b.rect.right <= 640);
+            assert!(b.rect.top >= 0 && b.rect.bottom <= 360);
         }
         assert!(st.finalize_action(OverlayAction::Cancel));
         assert!(slot.lock().unwrap().is_none());

@@ -1,3 +1,4 @@
+pub mod popup;
 pub mod remote_svg;
 pub mod tab_device;
 pub mod tab_keys;
@@ -71,6 +72,11 @@ enum WorkerCmd {
         text: String,
         target_lang: String,
     },
+    RunFormulaLatex {
+        image_path: Option<String>,
+        text: String,
+    },
+    PinImageFile(String),
     FetchLastOcr,
     CheckUpdates,
     ApplyUpdate(String),
@@ -92,6 +98,10 @@ enum WorkerEvt {
         provider: String,
         elapsed_ms: u64,
     },
+    FormulaOk {
+        latex: String,
+        provider: String,
+    },
     UpdateChecked(Result<UpdateCheckResult, String>),
     UpdateApplyMsg(String),
     SetupMsg(String),
@@ -110,6 +120,9 @@ pub struct UiState {
     pub key_picker_modal: Option<(String, String)>,
     pub ocr_source_text: String,
     pub ocr_translated_text: String,
+    pub ocr_latex_formula: String,
+    pub ocr_lines: Vec<ocr_engine::OcrLine>,
+    pub ocr_qr_codes: Vec<ocr_engine::QrCodeResult>,
     pub ocr_meta_line: String,
     pub ocr_test_image_path: String,
     pub ocr_error: String,
@@ -150,6 +163,9 @@ impl UiState {
             key_picker_modal: None,
             ocr_source_text: String::new(),
             ocr_translated_text: String::new(),
+            ocr_latex_formula: String::new(),
+            ocr_lines: Vec::new(),
+            ocr_qr_codes: Vec::new(),
             ocr_meta_line: String::new(),
             ocr_test_image_path: AppConfig::default_data_dir()
                 .join("last_capture.png")
@@ -177,6 +193,9 @@ impl UiState {
     fn apply_last_ocr(&mut self, res: LastOcrResult) {
         self.ocr_source_text = res.source_text;
         self.ocr_translated_text = res.translated_text;
+        self.ocr_latex_formula = res.latex_formula;
+        self.ocr_lines = res.lines;
+        self.ocr_qr_codes = res.qr_codes;
         if !res.image_path.is_empty() {
             self.ocr_test_image_path = res.image_path;
         }
@@ -242,6 +261,23 @@ impl UiState {
             text: self.ocr_source_text.clone(),
             target_lang: self.config.translation.target_lang.clone(),
         });
+    }
+
+    pub fn send_run_formula_latex(&mut self) {
+        self.ocr_error.clear();
+        let img_p = self.ocr_test_image_path.trim();
+        let _ = self.cmd_tx.send(WorkerCmd::RunFormulaLatex {
+            image_path: if img_p.is_empty() {
+                None
+            } else {
+                Some(img_p.to_owned())
+            },
+            text: self.ocr_source_text.clone(),
+        });
+    }
+
+    pub fn send_pin_image_file(&self, path: String) {
+        let _ = self.cmd_tx.send(WorkerCmd::PinImageFile(path));
     }
 
     pub fn send_fetch_last_ocr(&self) {
@@ -311,6 +347,11 @@ impl UiState {
                     self.ocr_translated_text = translated;
                     self.ocr_meta_line =
                         format!("翻译引擎: {provider} | 耗时: {elapsed_ms} ms");
+                    self.ocr_error.clear();
+                }
+                WorkerEvt::FormulaOk { latex, provider } => {
+                    self.ocr_latex_formula = latex;
+                    self.toast_msg = format!("✓ LaTeX 公式识别完成 ({provider})");
                     self.ocr_error.clear();
                 }
                 WorkerEvt::UpdateChecked(Ok(res)) => {
@@ -514,6 +555,8 @@ fn spawn_ui_worker(cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvt>, ctx: 
                                         provider_used: String::new(),
                                         image_path: path,
                                         lines: ocr.lines,
+                                        qr_codes: Vec::new(),
+                                        latex_formula: String::new(),
                                         elapsed_ms: ocr.elapsed_ms,
                                     })));
                                 }
@@ -551,6 +594,43 @@ fn spawn_ui_worker(cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvt>, ctx: 
                             }
                         }
                     }
+                    WorkerCmd::RunFormulaLatex { image_path, text } => {
+                        let res = client
+                            .run_formula_latex(image_path.as_deref(), &text)
+                            .or_else(|_| {
+                                let cfg = AppConfig::load_default();
+                                let router =
+                                    translator::TranslatorRouter::from_config(&cfg.translation);
+                                let png_bytes = image_path
+                                    .as_deref()
+                                    .and_then(|p| std::fs::read(Path::new(p)).ok());
+                                router
+                                    .recognize_formula_latex(png_bytes.as_deref(), &text)
+                                    .map_err(|e| anyhow::anyhow!("{e}"))
+                            });
+                        match res {
+                            Ok(r) => {
+                                let _ = evt_tx.send(WorkerEvt::FormulaOk {
+                                    latex: r.translated_text,
+                                    provider: r.provider_used,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(WorkerEvt::OcrError(format!(
+                                    "公式识别失败: {e}"
+                                )));
+                            }
+                        }
+                    }
+                    WorkerCmd::PinImageFile(path) => match client.pin_image_file(&path) {
+                        Ok(()) => {
+                            let _ = evt_tx
+                                .send(WorkerEvt::Toast(format!("📌 已置顶本地图片: {path}")));
+                        }
+                        Err(e) => {
+                            let _ = evt_tx.send(WorkerEvt::Toast(format!("置顶图片失败: {e}")));
+                        }
+                    },
                     WorkerCmd::FetchLastOcr => {
                         if let Ok(last) = client.get_last_ocr_result() {
                             let _ = evt_tx.send(WorkerEvt::LastOcr(last));

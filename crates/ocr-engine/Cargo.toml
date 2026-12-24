@@ -9,6 +9,7 @@ core-proto = { path = "../core-proto" }
 image.workspace = true
 ndarray.workspace = true
 ort.workspace = true
+rqrr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -26,3 +27,6 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 zip.workspace = true
+
+[dev-dependencies]
+qrcode = { version = "0.14", default-features = false }

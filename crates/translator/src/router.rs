@@ -173,6 +173,74 @@ impl TranslatorRouter {
 
         self.free.translate(req)
     }
+
+    /// Recognize a mathematical formula from PNG bytes and/or OCR text into clean LaTeX
+    /// via Magpie vision/chat or configured OpenAI-compatible LLM.
+    pub fn recognize_formula_latex(
+        &self,
+        png_bytes: Option<&[u8]>,
+        ocr_text: &str,
+    ) -> Result<TranslateResponse, TranslateError> {
+        if png_bytes.is_none() && ocr_text.trim().is_empty() {
+            return Err(TranslateError::EmptyInput);
+        }
+
+        let try_magpie = || -> Result<TranslateResponse, TranslateError> {
+            probe_tcp_endpoint(
+                &self.magpie.base_url,
+                self.magpie_probe_timeout
+                    .min(Duration::from_millis(AUTO_MAGPIE_PROBE_TIMEOUT_MS)),
+            )?;
+            let mut r = crate::formula::post_formula_latex(
+                &self.magpie.completions_url(),
+                None,
+                &self.magpie.model,
+                png_bytes,
+                ocr_text,
+                self.magpie.connect_timeout,
+                self.magpie.request_timeout,
+            )?;
+            r.provider_used = "magpie_latex".to_owned();
+            Ok(r)
+        };
+
+        let try_llm = || -> Result<TranslateResponse, TranslateError> {
+            if !self.has_llm_credentials() {
+                return Err(TranslateError::Config(
+                    "请配置 LLM API Key 或启动本地 Magpie 以使用公式 LaTeX 识别".to_owned(),
+                ));
+            }
+            let mut r = crate::formula::post_formula_latex(
+                &self.llm.completions_url(),
+                Some(&self.llm.api_key),
+                &self.llm.model,
+                png_bytes,
+                ocr_text,
+                self.llm.connect_timeout,
+                self.llm.request_timeout,
+            )?;
+            r.provider_used = "llm_latex".to_owned();
+            Ok(r)
+        };
+
+        match self.mode {
+            RouterMode::Llm => try_llm(),
+            RouterMode::Magpie => try_magpie(),
+            RouterMode::Auto | RouterMode::Free => {
+                if self.prefer_llm_over_magpie && self.has_llm_credentials() {
+                    try_llm().or_else(|_| try_magpie())
+                } else {
+                    try_magpie().or_else(|e| {
+                        if self.has_llm_credentials() {
+                            try_llm()
+                        } else {
+                            Err(e)
+                        }
+                    })
+                }
+            }
+        }
+    }
 }
 
 impl TranslateProvider for TranslatorRouter {

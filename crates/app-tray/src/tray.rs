@@ -25,6 +25,12 @@ const APP_PNG_BYTES: &[u8] = include_bytes!("../../../assets/app.png");
 const HOTKEY_ID_REGION: i32 = 1;
 const HOTKEY_ID_OCR: i32 = 2;
 const HOTKEY_ID_TRANSLATE: i32 = 3;
+const HOTKEY_ID_REPEAT_LAST: i32 = 4;
+const HOTKEY_ID_DELAYED: i32 = 5;
+const HOTKEY_ID_SCROLL: i32 = 6;
+const HOTKEY_ID_PIN_CLIPBOARD: i32 = 7;
+const HOTKEY_ID_SELECTION_TRANSLATE: i32 = 8;
+const HOTKEY_ID_RECORD_GIF: i32 = 9;
 const WM_TRAY_WAKE: u32 = WM_APP + 7;
 const TIMER_HOTKEY_SYNC: usize = 101;
 
@@ -57,54 +63,79 @@ pub fn parse_global_hotkey(hotkey_str: &str) -> Option<(HOT_KEY_MODIFIERS, u32)>
     vk.map(|k| (mods, k))
 }
 
+#[derive(Default)]
 struct RegisteredHotkeys {
     region: String,
     ocr: String,
     translate: String,
+    repeat_last: String,
+    delayed: String,
+    scroll: String,
+    pin_clipboard: String,
+    selection_translate: String,
+    record_gif: String,
+}
+
+fn sync_one_hotkey(id: i32, current: &mut String, desired: &str) {
+    if current.as_str() != desired {
+        unsafe {
+            let _ = UnregisterHotKey(HWND::default(), id);
+        }
+        if !desired.trim().is_empty()
+            && let Some((mods, vk)) = parse_global_hotkey(desired)
+        {
+            unsafe {
+                let _ = RegisterHotKey(HWND::default(), id, mods, vk);
+            }
+        }
+        *current = desired.to_owned();
+    }
 }
 
 impl RegisteredHotkeys {
     fn sync(&mut self, cfg: &core_proto::config::CaptureConfig) {
-        if self.region != cfg.hotkey_region {
-            unsafe {
-                let _ = UnregisterHotKey(HWND::default(), HOTKEY_ID_REGION);
-            }
-            if let Some((mods, vk)) = parse_global_hotkey(&cfg.hotkey_region) {
-                unsafe {
-                    let _ = RegisterHotKey(HWND::default(), HOTKEY_ID_REGION, mods, vk);
-                }
-            }
-            self.region = cfg.hotkey_region.clone();
-        }
-        if self.ocr != cfg.hotkey_ocr {
-            unsafe {
-                let _ = UnregisterHotKey(HWND::default(), HOTKEY_ID_OCR);
-            }
-            if let Some((mods, vk)) = parse_global_hotkey(&cfg.hotkey_ocr) {
-                unsafe {
-                    let _ = RegisterHotKey(HWND::default(), HOTKEY_ID_OCR, mods, vk);
-                }
-            }
-            self.ocr = cfg.hotkey_ocr.clone();
-        }
-        if self.translate != cfg.hotkey_translate {
-            unsafe {
-                let _ = UnregisterHotKey(HWND::default(), HOTKEY_ID_TRANSLATE);
-            }
-            if let Some((mods, vk)) = parse_global_hotkey(&cfg.hotkey_translate) {
-                unsafe {
-                    let _ = RegisterHotKey(HWND::default(), HOTKEY_ID_TRANSLATE, mods, vk);
-                }
-            }
-            self.translate = cfg.hotkey_translate.clone();
-        }
+        sync_one_hotkey(HOTKEY_ID_REGION, &mut self.region, &cfg.hotkey_region);
+        sync_one_hotkey(HOTKEY_ID_OCR, &mut self.ocr, &cfg.hotkey_ocr);
+        sync_one_hotkey(HOTKEY_ID_TRANSLATE, &mut self.translate, &cfg.hotkey_translate);
+        sync_one_hotkey(
+            HOTKEY_ID_REPEAT_LAST,
+            &mut self.repeat_last,
+            &cfg.hotkey_repeat_last,
+        );
+        sync_one_hotkey(HOTKEY_ID_DELAYED, &mut self.delayed, &cfg.hotkey_delayed);
+        sync_one_hotkey(HOTKEY_ID_SCROLL, &mut self.scroll, &cfg.hotkey_scroll);
+        sync_one_hotkey(
+            HOTKEY_ID_PIN_CLIPBOARD,
+            &mut self.pin_clipboard,
+            &cfg.hotkey_pin_clipboard,
+        );
+        sync_one_hotkey(
+            HOTKEY_ID_SELECTION_TRANSLATE,
+            &mut self.selection_translate,
+            &cfg.hotkey_selection_translate,
+        );
+        sync_one_hotkey(
+            HOTKEY_ID_RECORD_GIF,
+            &mut self.record_gif,
+            &cfg.hotkey_record_gif,
+        );
     }
 
     fn unregister_all(&self) {
-        unsafe {
-            let _ = UnregisterHotKey(HWND::default(), HOTKEY_ID_REGION);
-            let _ = UnregisterHotKey(HWND::default(), HOTKEY_ID_OCR);
-            let _ = UnregisterHotKey(HWND::default(), HOTKEY_ID_TRANSLATE);
+        for id in [
+            HOTKEY_ID_REGION,
+            HOTKEY_ID_OCR,
+            HOTKEY_ID_TRANSLATE,
+            HOTKEY_ID_REPEAT_LAST,
+            HOTKEY_ID_DELAYED,
+            HOTKEY_ID_SCROLL,
+            HOTKEY_ID_PIN_CLIPBOARD,
+            HOTKEY_ID_SELECTION_TRANSLATE,
+            HOTKEY_ID_RECORD_GIF,
+        ] {
+            unsafe {
+                let _ = UnregisterHotKey(HWND::default(), id);
+            }
         }
     }
 }
@@ -115,18 +146,31 @@ pub fn run_tray_loop(bridge: Arc<HbgBridge>, stop_flag: Arc<AtomicBool>) -> Resu
     let menu = Menu::new();
     let item_open_ui = MenuItem::new("打开设置与工作台", true, None);
     let item_region = MenuItem::new("区域截图", true, None);
+    let item_repeat = MenuItem::new("重复上次区域截图", true, None);
+    let item_delayed = MenuItem::new("延时截图 (3s/5s)", true, None);
+    let item_scroll = MenuItem::new("滚动长截图", true, None);
+    let item_gif = MenuItem::new("区域 GIF 录屏", true, None);
     let item_ocr = MenuItem::new("截图识别 OCR", true, None);
     let item_translate = MenuItem::new("截图翻译", true, None);
+    let item_sel_translate = MenuItem::new("划词翻译 (Ctrl+Alt+D)", true, None);
     let item_pin = MenuItem::new("截图并置顶贴图", true, None);
+    let item_pin_clip = MenuItem::new("剪贴板图片置顶贴图", true, None);
     let item_toggle_service = MenuItem::new("启动/停止语音桥接", true, None);
     let item_quit = MenuItem::new("退出", true, None);
 
     menu.append(&item_open_ui)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_region)?;
+    menu.append(&item_repeat)?;
+    menu.append(&item_delayed)?;
+    menu.append(&item_scroll)?;
+    menu.append(&item_gif)?;
+    menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_ocr)?;
     menu.append(&item_translate)?;
+    menu.append(&item_sel_translate)?;
     menu.append(&item_pin)?;
+    menu.append(&item_pin_clip)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_toggle_service)?;
     menu.append(&PredefinedMenuItem::separator())?;
@@ -160,11 +204,7 @@ pub fn run_tray_loop(bridge: Arc<HbgBridge>, stop_flag: Arc<AtomicBool>) -> Resu
         }
     })));
 
-    let mut hotkeys = RegisteredHotkeys {
-        region: String::new(),
-        ocr: String::new(),
-        translate: String::new(),
-    };
+    let mut hotkeys = RegisteredHotkeys::default();
     hotkeys.sync(&bridge.config().capture);
 
     unsafe {
@@ -184,6 +224,16 @@ pub fn run_tray_loop(bridge: Arc<HbgBridge>, stop_flag: Arc<AtomicBool>) -> Resu
                 HOTKEY_ID_REGION => bridge.trigger_suite_action(SuiteAction::ScreenshotRegion),
                 HOTKEY_ID_OCR => bridge.trigger_suite_action(SuiteAction::ScreenshotOcr),
                 HOTKEY_ID_TRANSLATE => bridge.trigger_suite_action(SuiteAction::ScreenshotTranslate),
+                HOTKEY_ID_REPEAT_LAST => {
+                    bridge.trigger_suite_action(SuiteAction::ScreenshotRepeatLast)
+                }
+                HOTKEY_ID_DELAYED => bridge.trigger_suite_action(SuiteAction::ScreenshotDelayed),
+                HOTKEY_ID_SCROLL => bridge.trigger_suite_action(SuiteAction::ScreenshotScroll),
+                HOTKEY_ID_PIN_CLIPBOARD => bridge.trigger_suite_action(SuiteAction::PinClipboard),
+                HOTKEY_ID_SELECTION_TRANSLATE => {
+                    bridge.trigger_suite_action(SuiteAction::SelectionTranslate)
+                }
+                HOTKEY_ID_RECORD_GIF => bridge.trigger_suite_action(SuiteAction::RecordGif),
                 _ => {}
             }
         } else if msg.message == WM_TIMER && msg.wParam.0 == TIMER_HOTKEY_SYNC {
@@ -222,12 +272,24 @@ pub fn run_tray_loop(bridge: Arc<HbgBridge>, stop_flag: Arc<AtomicBool>) -> Resu
                 bridge.focus_or_launch_ui(None);
             } else if ev.id == item_region.id() {
                 bridge.trigger_suite_action(SuiteAction::ScreenshotRegion);
+            } else if ev.id == item_repeat.id() {
+                bridge.trigger_suite_action(SuiteAction::ScreenshotRepeatLast);
+            } else if ev.id == item_delayed.id() {
+                bridge.trigger_suite_action(SuiteAction::ScreenshotDelayed);
+            } else if ev.id == item_scroll.id() {
+                bridge.trigger_suite_action(SuiteAction::ScreenshotScroll);
+            } else if ev.id == item_gif.id() {
+                bridge.trigger_suite_action(SuiteAction::RecordGif);
             } else if ev.id == item_ocr.id() {
                 bridge.trigger_suite_action(SuiteAction::ScreenshotOcr);
             } else if ev.id == item_translate.id() {
                 bridge.trigger_suite_action(SuiteAction::ScreenshotTranslate);
+            } else if ev.id == item_sel_translate.id() {
+                bridge.trigger_suite_action(SuiteAction::SelectionTranslate);
             } else if ev.id == item_pin.id() {
                 bridge.trigger_suite_action(SuiteAction::PinCapture);
+            } else if ev.id == item_pin_clip.id() {
+                bridge.trigger_suite_action(SuiteAction::PinClipboard);
             } else if ev.id == item_toggle_service.id() {
                 if bridge.is_service_running() {
                     bridge.stop_service();

@@ -1,3 +1,4 @@
+pub mod formula;
 pub mod free_fallback;
 pub mod llm;
 pub mod magpie;
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ureq::Agent;
 
+pub use formula::{encode_base64, normalize_latex_output, post_formula_latex};
 pub use free_fallback::{FreeEndpoint, FreeFallbackProvider};
 pub use llm::LlmProvider;
 pub use magpie::MagpieProvider;

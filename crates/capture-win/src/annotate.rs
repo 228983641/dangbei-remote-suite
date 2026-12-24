@@ -11,6 +11,15 @@ pub enum Annotation {
         stroke_width: u32,
         color: [u8; 4],
     },
+    RoundedRect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: u32,
+        stroke_width: u32,
+        color: [u8; 4],
+    },
     Ellipse {
         cx: i32,
         cy: i32,
@@ -22,6 +31,16 @@ pub enum Annotation {
     Arrow {
         x1: i32,
         y1: i32,
+        x2: i32,
+        y2: i32,
+        stroke_width: u32,
+        color: [u8; 4],
+    },
+    CurvedArrow {
+        x1: i32,
+        y1: i32,
+        cx: i32,
+        cy: i32,
         x2: i32,
         y2: i32,
         stroke_width: u32,
@@ -39,12 +58,33 @@ pub enum Annotation {
         h: i32,
         color: [u8; 4],
     },
+    Spotlight {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        dim_alpha: u8,
+    },
     Mosaic {
         x: i32,
         y: i32,
         w: i32,
         h: i32,
         block_size: u32,
+    },
+    GaussianBlur {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: u32,
+    },
+    SolidRedact {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: [u8; 4],
     },
     Text {
         x: i32,
@@ -60,6 +100,237 @@ pub enum Annotation {
         number: u32,
         color: [u8; 4],
     },
+}
+
+impl Annotation {
+    /// Returns axis-aligned bounding box `(left, top, right, bottom)` in image-local coordinates.
+    pub fn bounding_box(&self) -> (i32, i32, i32, i32) {
+        match self {
+            Annotation::Rect { x, y, w, h, .. }
+            | Annotation::RoundedRect { x, y, w, h, .. }
+            | Annotation::Highlight { x, y, w, h, .. }
+            | Annotation::Spotlight { x, y, w, h, .. }
+            | Annotation::Mosaic { x, y, w, h, .. }
+            | Annotation::GaussianBlur { x, y, w, h, .. }
+            | Annotation::SolidRedact { x, y, w, h, .. } => normalize_xywh(*x, *y, *w, *h),
+            Annotation::Ellipse { cx, cy, rx, ry, .. } => {
+                let rx = rx.abs();
+                let ry = ry.abs();
+                (*cx - rx, *cy - ry, *cx + rx, *cy + ry)
+            }
+            Annotation::Arrow { x1, y1, x2, y2, .. } => {
+                ((*x1).min(*x2), (*y1).min(*y2), (*x1).max(*x2), (*y1).max(*y2))
+            }
+            Annotation::CurvedArrow {
+                x1,
+                y1,
+                cx,
+                cy,
+                x2,
+                y2,
+                ..
+            } => (
+                (*x1).min(*cx).min(*x2),
+                (*y1).min(*cy).min(*y2),
+                (*x1).max(*cx).max(*x2),
+                (*y1).max(*cy).max(*y2),
+            ),
+            Annotation::Freehand { points, .. } => {
+                if points.is_empty() {
+                    return (0, 0, 0, 0);
+                }
+                let mut l = i32::MAX;
+                let mut t = i32::MAX;
+                let mut r = i32::MIN;
+                let mut b = i32::MIN;
+                for &(px, py) in points {
+                    l = l.min(px);
+                    t = t.min(py);
+                    r = r.max(px);
+                    b = b.max(py);
+                }
+                (l, t, r, b)
+            }
+            Annotation::Text {
+                x,
+                y,
+                font_size,
+                text,
+                ..
+            } => {
+                let scale = (*font_size / 7).max(1) as i32;
+                let mut max_cols = 1i32;
+                let mut lines = 1i32;
+                let mut cur = 0i32;
+                for ch in text.chars() {
+                    if ch == '\n' {
+                        max_cols = max_cols.max(cur);
+                        cur = 0;
+                        lines += 1;
+                    } else {
+                        cur += 1;
+                    }
+                }
+                max_cols = max_cols.max(cur);
+                (*x, *y, *x + max_cols * 6 * scale, *y + lines * 9 * scale)
+            }
+            Annotation::StepBadge { cx, cy, radius, .. } => {
+                let r = (*radius).max(8) as i32;
+                (*cx - r, *cy - r, *cx + r, *cy + r)
+            }
+        }
+    }
+
+    /// Hit-test whether point `(px, py)` touches this annotation within `tolerance` pixels.
+    pub fn hit_test(&self, px: i32, py: i32, tolerance: i32) -> bool {
+        let tol = tolerance.max(4);
+        match self {
+            Annotation::StepBadge { cx, cy, radius, .. } => {
+                let r = (*radius).max(8) as i32 + tol;
+                let dx = px - *cx;
+                let dy = py - *cy;
+                dx * dx + dy * dy <= r * r
+            }
+            Annotation::Arrow { x1, y1, x2, y2, .. } => {
+                point_to_segment_dist(px as f32, py as f32, *x1 as f32, *y1 as f32, *x2 as f32, *y2 as f32)
+                    <= tol as f32
+            }
+            Annotation::CurvedArrow {
+                x1,
+                y1,
+                cx,
+                cy,
+                x2,
+                y2,
+                ..
+            } => {
+                let steps = 20;
+                let mut prev = (*x1 as f32, *y1 as f32);
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let pt = quad_bezier((*x1 as f32, *y1 as f32), (*cx as f32, *cy as f32), (*x2 as f32, *y2 as f32), t);
+                    if point_to_segment_dist(px as f32, py as f32, prev.0, prev.1, pt.0, pt.1) <= tol as f32 {
+                        return true;
+                    }
+                    prev = pt;
+                }
+                false
+            }
+            Annotation::Freehand { points, .. } => {
+                if points.len() == 1 {
+                    let dx = px - points[0].0;
+                    let dy = py - points[0].1;
+                    return dx * dx + dy * dy <= tol * tol;
+                }
+                for win in points.windows(2) {
+                    if point_to_segment_dist(
+                        px as f32,
+                        py as f32,
+                        win[0].0 as f32,
+                        win[0].1 as f32,
+                        win[1].0 as f32,
+                        win[1].1 as f32,
+                    ) <= tol as f32
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => {
+                let (l, t, r, b) = self.bounding_box();
+                px >= l - tol && px <= r + tol && py >= t - tol && py <= b + tol
+            }
+        }
+    }
+
+    /// Translate annotation position by `(dx, dy)` pixels.
+    pub fn translate(&mut self, dx: i32, dy: i32) {
+        match self {
+            Annotation::Rect { x, y, .. }
+            | Annotation::RoundedRect { x, y, .. }
+            | Annotation::Highlight { x, y, .. }
+            | Annotation::Spotlight { x, y, .. }
+            | Annotation::Mosaic { x, y, .. }
+            | Annotation::GaussianBlur { x, y, .. }
+            | Annotation::SolidRedact { x, y, .. }
+            | Annotation::Text { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
+            Annotation::Ellipse { cx, cy, .. } | Annotation::StepBadge { cx, cy, .. } => {
+                *cx += dx;
+                *cy += dy;
+            }
+            Annotation::Arrow { x1, y1, x2, y2, .. } => {
+                *x1 += dx;
+                *y1 += dy;
+                *x2 += dx;
+                *y2 += dy;
+            }
+            Annotation::CurvedArrow {
+                x1,
+                y1,
+                cx,
+                cy,
+                x2,
+                y2,
+                ..
+            } => {
+                *x1 += dx;
+                *y1 += dy;
+                *cx += dx;
+                *cy += dy;
+                *x2 += dx;
+                *y2 += dy;
+            }
+            Annotation::Freehand { points, .. } => {
+                for pt in points.iter_mut() {
+                    pt.0 += dx;
+                    pt.1 += dy;
+                }
+            }
+        }
+    }
+
+    /// Resize annotation bottom-right handle / endpoint by `(dx, dy)`.
+    pub fn resize_by(&mut self, dx: i32, dy: i32) {
+        match self {
+            Annotation::Rect { w, h, .. }
+            | Annotation::RoundedRect { w, h, .. }
+            | Annotation::Highlight { w, h, .. }
+            | Annotation::Spotlight { w, h, .. }
+            | Annotation::Mosaic { w, h, .. }
+            | Annotation::GaussianBlur { w, h, .. }
+            | Annotation::SolidRedact { w, h, .. } => {
+                *w = (*w + dx).max(4);
+                *h = (*h + dy).max(4);
+            }
+            Annotation::Ellipse { rx, ry, .. } => {
+                *rx = (*rx + dx).max(2);
+                *ry = (*ry + dy).max(2);
+            }
+            Annotation::Arrow { x2, y2, .. } => {
+                *x2 += dx;
+                *y2 += dy;
+            }
+            Annotation::CurvedArrow { cx, cy, x2, y2, .. } => {
+                *cx += dx / 2;
+                *cy += dy / 2;
+                *x2 += dx;
+                *y2 += dy;
+            }
+            Annotation::StepBadge { radius, .. } => {
+                let next = (*radius as i32 + (dx + dy) / 2).clamp(8, 48);
+                *radius = next as u32;
+            }
+            Annotation::Text { font_size, .. } => {
+                let next = (*font_size as i32 + dy / 2).clamp(7, 64);
+                *font_size = next as u32;
+            }
+            Annotation::Freehand { .. } => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,10 +386,96 @@ impl AnnotationStack {
         &self.items
     }
 
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut Annotation> {
+        self.items.get_mut(idx)
+    }
+
+    /// Hit-test from top-most annotation down to bottom-most.
+    pub fn hit_test(&self, px: i32, py: i32) -> Option<usize> {
+        for (idx, ann) in self.items.iter().enumerate().rev() {
+            if ann.hit_test(px, py, 6) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn move_item(&mut self, idx: usize, dx: i32, dy: i32) -> bool {
+        if let Some(ann) = self.items.get_mut(idx) {
+            ann.translate(dx, dy);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn resize_item(&mut self, idx: usize, dx: i32, dy: i32) -> bool {
+        if let Some(ann) = self.items.get_mut(idx) {
+            ann.resize_by(dx, dy);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_item(&mut self, idx: usize) -> Option<Annotation> {
+        if idx < self.items.len() {
+            let removed = self.items.remove(idx);
+            self.redo_stack.push(removed.clone());
+            Some(removed)
+        } else {
+            None
+        }
+    }
+
     pub fn render_onto(&self, base: &CapturedImage) -> CapturedImage {
+        self.render_onto_with_preview(base, None)
+    }
+
+    /// Render all committed annotations plus an optional live drag preview onto `base`,
+    /// ensuring multiple `Spotlight` annotations (including an active preview) union cleanly
+    /// without double-dimming.
+    pub fn render_onto_with_preview(
+        &self,
+        base: &CapturedImage,
+        preview: Option<&Annotation>,
+    ) -> CapturedImage {
         let mut out = base.clone();
-        for ann in &self.items {
-            rasterize_annotation(&mut out, ann);
+
+        // Collect all Spotlight regions so multiple spotlights combine cleanly (union of bright holes).
+        let mut spotlights: Vec<(i32, i32, i32, i32, u8)> = self
+            .items
+            .iter()
+            .chain(preview.into_iter())
+            .filter_map(|ann| match ann {
+                Annotation::Spotlight {
+                    x,
+                    y,
+                    w,
+                    h,
+                    dim_alpha,
+                } => {
+                    let (l, t, r, b) = normalize_xywh(*x, *y, *w, *h);
+                    if r > l && b > t {
+                        Some((l, t, r, b, *dim_alpha))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+
+        if !spotlights.is_empty() {
+            let dim_alpha = spotlights.iter().map(|s| s.4).max().unwrap_or(150);
+            apply_spotlights(&mut out, &spotlights, dim_alpha);
+            spotlights.clear();
+        }
+
+        for ann in self.items.iter().chain(preview.into_iter()) {
+            if !matches!(ann, Annotation::Spotlight { .. }) {
+                rasterize_annotation(&mut out, ann);
+            }
         }
         out
     }
@@ -143,6 +500,17 @@ pub fn rasterize_annotation(img: &mut CapturedImage, ann: &Annotation) {
             fill_rect(img, left, (bottom - sw).max(top), right, bottom, *color);
             fill_rect(img, left, top, (left + sw).min(right), bottom, *color);
             fill_rect(img, (right - sw).max(left), top, right, bottom, *color);
+        }
+        Annotation::RoundedRect {
+            x,
+            y,
+            w,
+            h,
+            radius,
+            stroke_width,
+            color,
+        } => {
+            draw_rounded_rect(img, *x, *y, *w, *h, *radius, *stroke_width, *color);
         }
         Annotation::Ellipse {
             cx,
@@ -226,6 +594,18 @@ pub fn rasterize_annotation(img: &mut CapturedImage, ann: &Annotation) {
             let p_right = (base_x - px * head_half_w, base_y - py * head_half_w);
             fill_triangle(img, p_tip, p_left, p_right, *color);
         }
+        Annotation::CurvedArrow {
+            x1,
+            y1,
+            cx,
+            cy,
+            x2,
+            y2,
+            stroke_width,
+            color,
+        } => {
+            draw_curved_arrow(img, *x1, *y1, *cx, *cy, *x2, *y2, *stroke_width, *color);
+        }
         Annotation::Freehand {
             points,
             stroke_width,
@@ -257,6 +637,33 @@ pub fn rasterize_annotation(img: &mut CapturedImage, ann: &Annotation) {
             if c[3] == 255 {
                 c[3] = 100;
             }
+            fill_rect(img, left, top, right, bottom, c);
+        }
+        Annotation::Spotlight {
+            x,
+            y,
+            w,
+            h,
+            dim_alpha,
+        } => {
+            let (l, t, r, b) = normalize_xywh(*x, *y, *w, *h);
+            if r > l && b > t {
+                apply_spotlights(img, &[(l, t, r, b, *dim_alpha)], *dim_alpha);
+            }
+        }
+        Annotation::GaussianBlur {
+            x,
+            y,
+            w,
+            h,
+            radius,
+        } => {
+            apply_gaussian_blur(img, *x, *y, *w, *h, *radius);
+        }
+        Annotation::SolidRedact { x, y, w, h, color } => {
+            let (left, top, right, bottom) = normalize_xywh(*x, *y, *w, *h);
+            let mut c = *color;
+            c[3] = 255;
             fill_rect(img, left, top, right, bottom, c);
         }
         Annotation::Mosaic {
@@ -353,6 +760,234 @@ fn normalize_xywh(x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
     let x2 = x.saturating_add(w);
     let y2 = y.saturating_add(h);
     (x.min(x2), y.min(y2), x.max(x2), y.max(y2))
+}
+
+fn quad_bezier(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), t: f32) -> (f32, f32) {
+    let u = 1.0 - t;
+    let x = u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0;
+    let y = u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1;
+    (x, y)
+}
+
+fn point_to_segment_dist(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let vx = x2 - x1;
+    let vy = y2 - y1;
+    let len_sq = vx * vx + vy * vy;
+    let t = if len_sq > 1e-6 {
+        (((px - x1) * vx + (py - y1) * vy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = x1 + t * vx;
+    let cy = y1 + t * vy;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+fn draw_rounded_rect(
+    img: &mut CapturedImage,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: u32,
+    stroke_width: u32,
+    color: [u8; 4],
+) {
+    let (left, top, right, bottom) = normalize_xywh(x, y, w, h);
+    let rw = right - left;
+    let rh = bottom - top;
+    if rw <= 0 || rh <= 0 {
+        return;
+    }
+    let r = (radius as i32).min(rw / 2).min(rh / 2).max(0) as f32;
+    let sw = (stroke_width.max(1)) as f32;
+    let half_sw = (sw * 0.5).max(0.6);
+
+    let min_x = (left - sw as i32 - 1).max(0);
+    let max_x = (right + sw as i32 + 1).min(img.width as i32 - 1);
+    let min_y = (top - sw as i32 - 1).max(0);
+    let max_y = (bottom + sw as i32 + 1).min(img.height as i32 - 1);
+
+    let cx = (left + right) as f32 * 0.5;
+    let cy = (top + bottom) as f32 * 0.5;
+    let bx = (rw as f32 * 0.5 - r).max(0.0);
+    let by = (rh as f32 * 0.5 - r).max(0.0);
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let qx = (px as f32 + 0.5 - cx).abs() - bx;
+            let qy = (py as f32 + 0.5 - cy).abs() - by;
+            let out_dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let in_dist = qx.max(qy).min(0.0);
+            let sdf = out_dist + in_dist - r;
+            if sdf.abs() <= half_sw {
+                blend_pixel(img, px, py, color);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_curved_arrow(
+    img: &mut CapturedImage,
+    x1: i32,
+    y1: i32,
+    cx: i32,
+    cy: i32,
+    x2: i32,
+    y2: i32,
+    stroke_width: u32,
+    color: [u8; 4],
+) {
+    let sw = stroke_width.max(1) as f32;
+    let radius = (sw * 0.5).max(0.8);
+    let p0 = (x1 as f32, y1 as f32);
+    let p1 = (cx as f32, cy as f32);
+    let p2 = (x2 as f32, y2 as f32);
+
+    let chord = ((p2.0 - p0.0).powi(2) + (p2.1 - p0.1).powi(2)).sqrt();
+    if chord < 1.0 {
+        draw_disc(img, x1, y1, radius, color);
+        return;
+    }
+
+    let steps = 32usize;
+    let mut prev = p0;
+    for i in 1..=steps {
+        let t = (i as f32 / steps as f32) * 0.94;
+        let pt = quad_bezier(p0, p1, p2, t);
+        draw_thick_segment(img, prev.0, prev.1, pt.0, pt.1, radius, color);
+        prev = pt;
+    }
+
+    // Tangent at t = 1 is 2 * (p2 - p1)
+    let mut tx = p2.0 - p1.0;
+    let mut ty = p2.1 - p1.1;
+    let t_len = (tx * tx + ty * ty).sqrt();
+    if t_len < 1e-4 {
+        tx = p2.0 - p0.0;
+        ty = p2.1 - p0.1;
+    }
+    let norm = (tx * tx + ty * ty).sqrt().max(1e-4);
+    let ux = tx / norm;
+    let uy = ty / norm;
+    let head_len = (sw * 4.0 + 10.0).min(chord * 0.45).max(6.0);
+    let head_half_w = head_len * 0.48;
+    let base_x = p2.0 - ux * head_len;
+    let base_y = p2.1 - uy * head_len;
+    let px = -uy;
+    let py = ux;
+    fill_triangle(
+        img,
+        p2,
+        (base_x + px * head_half_w, base_y + py * head_half_w),
+        (base_x - px * head_half_w, base_y - py * head_half_w),
+        color,
+    );
+}
+
+fn apply_spotlights(img: &mut CapturedImage, spots: &[(i32, i32, i32, i32, u8)], dim_alpha: u8) {
+    let w = img.width as i32;
+    let h = img.height as i32;
+    let alpha = dim_alpha.clamp(40, 230) as u32;
+    let inv = 255 - alpha;
+
+    for py in 0..h {
+        for px in 0..w {
+            let inside = spots
+                .iter()
+                .any(|&(l, t, r, b, _)| px >= l && px < r && py >= t && py < b);
+            if !inside {
+                let idx = ((py as usize) * (img.width as usize) + (px as usize)) * 4;
+                img.rgba[idx] = ((img.rgba[idx] as u32 * inv) / 255) as u8;
+                img.rgba[idx + 1] = ((img.rgba[idx + 1] as u32 * inv) / 255) as u8;
+                img.rgba[idx + 2] = ((img.rgba[idx + 2] as u32 * inv) / 255) as u8;
+            }
+        }
+    }
+}
+
+/// Fast 3-pass separable box blur approximating a Gaussian blur over the specified rectangle.
+fn apply_gaussian_blur(
+    img: &mut CapturedImage,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: u32,
+) {
+    let (left, top, right, bottom) = normalize_xywh(x, y, w, h);
+    let l = left.max(0) as usize;
+    let t = top.max(0) as usize;
+    let r = right.min(img.width as i32).max(0) as usize;
+    let b = bottom.min(img.height as i32).max(0) as usize;
+    if r <= l || b <= t {
+        return;
+    }
+
+    let rw = r - l;
+    let rh = b - t;
+    let rad = (radius.clamp(1, 24)) as usize;
+    let stride = img.width as usize;
+
+    let mut cur = vec![0u8; rw * rh * 4];
+    for row in 0..rh {
+        let src_start = ((t + row) * stride + l) * 4;
+        let dst_start = row * rw * 4;
+        cur[dst_start..dst_start + rw * 4]
+            .copy_from_slice(&img.rgba[src_start..src_start + rw * 4]);
+    }
+    let mut tmp = vec![0u8; rw * rh * 4];
+
+    for _pass in 0..3 {
+        // Horizontal pass
+        for row in 0..rh {
+            for col in 0..rw {
+                let c0 = col.saturating_sub(rad);
+                let c1 = (col + rad + 1).min(rw);
+                let count = (c1 - c0) as u32;
+                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                for k in c0..c1 {
+                    let idx = (row * rw + k) * 4;
+                    sr += cur[idx] as u32;
+                    sg += cur[idx + 1] as u32;
+                    sb += cur[idx + 2] as u32;
+                }
+                let out = (row * rw + col) * 4;
+                tmp[out] = (sr / count) as u8;
+                tmp[out + 1] = (sg / count) as u8;
+                tmp[out + 2] = (sb / count) as u8;
+                tmp[out + 3] = 255;
+            }
+        }
+        // Vertical pass
+        for row in 0..rh {
+            let r0 = row.saturating_sub(rad);
+            let r1 = (row + rad + 1).min(rh);
+            let count = (r1 - r0) as u32;
+            for col in 0..rw {
+                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                for k in r0..r1 {
+                    let idx = (k * rw + col) * 4;
+                    sr += tmp[idx] as u32;
+                    sg += tmp[idx + 1] as u32;
+                    sb += tmp[idx + 2] as u32;
+                }
+                let out = (row * rw + col) * 4;
+                cur[out] = (sr / count) as u8;
+                cur[out + 1] = (sg / count) as u8;
+                cur[out + 2] = (sb / count) as u8;
+                cur[out + 3] = 255;
+            }
+        }
+    }
+
+    for row in 0..rh {
+        let src_start = row * rw * 4;
+        let dst_start = ((t + row) * stride + l) * 4;
+        img.rgba[dst_start..dst_start + rw * 4]
+            .copy_from_slice(&cur[src_start..src_start + rw * 4]);
+    }
 }
 
 fn fill_rect(img: &mut CapturedImage, left: i32, top: i32, right: i32, bottom: i32, color: [u8; 4]) {
@@ -778,5 +1413,111 @@ mod tests {
         assert_eq!(out.pixel_rgba(40, 40), Some([0, 0, 0, 255]));
         // Freehand midpoint (15, 15) is white
         assert_eq!(out.pixel_rgba(15, 15), Some([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn test_v21_annotations_blur_redact_spotlight_curved_rounded_and_hit_test() {
+        // Checkerboard base for verifying Gaussian blur & solid redaction & spotlight
+        let mut base = CapturedImage::from_solid(80, 80, 0, 0, [200, 200, 200, 255]).unwrap();
+        for y in 0..20 {
+            for x in 0..20 {
+                let v = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+                let idx = (y * 80 + x) * 4;
+                base.rgba[idx..idx + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+
+        let mut stack = AnnotationStack::new();
+        stack.push(Annotation::Spotlight {
+            x: 0,
+            y: 0,
+            w: 40,
+            h: 40,
+            dim_alpha: 180,
+        });
+        stack.push(Annotation::GaussianBlur {
+            x: 0,
+            y: 0,
+            w: 20,
+            h: 20,
+            radius: 3,
+        });
+        stack.push(Annotation::SolidRedact {
+            x: 22,
+            y: 2,
+            w: 12,
+            h: 12,
+            color: [15, 15, 15, 255],
+        });
+        stack.push(Annotation::RoundedRect {
+            x: 45,
+            y: 45,
+            w: 24,
+            h: 20,
+            radius: 6,
+            stroke_width: 2,
+            color: [0, 180, 255, 255],
+        });
+        stack.push(Annotation::CurvedArrow {
+            x1: 5,
+            y1: 50,
+            cx: 25,
+            cy: 35,
+            x2: 40,
+            y2: 60,
+            stroke_width: 2,
+            color: [255, 0, 128, 255],
+        });
+
+        let out = stack.render_onto(&base);
+        // Outside spotlight (75, 75) must be dimmed significantly below 200
+        let dim_px = out.pixel_rgba(75, 75).unwrap();
+        assert!(dim_px[0] < 90, "expected dimmed pixel outside spotlight, got {dim_px:?}");
+        // Inside Gaussian blur center (10, 10) must be averaged near mid-gray (~127)
+        let blur_px = out.pixel_rgba(10, 10).unwrap();
+        assert!(
+            (90..=165).contains(&blur_px[0]),
+            "expected blurred mid-gray, got {blur_px:?}"
+        );
+        // SolidRedact pixel
+        assert_eq!(out.pixel_rgba(26, 6), Some([15, 15, 15, 255]));
+        // RoundedRect top edge center (57, 45) should be cyan
+        assert_eq!(out.pixel_rgba(57, 45), Some([0, 180, 255, 255]));
+
+        // Hit-test, move, resize, delete (B6)
+        assert_eq!(stack.hit_test(26, 6), Some(2));
+        assert!(stack.move_item(2, 10, 10));
+        assert_eq!(stack.hit_test(36, 16), Some(2));
+        assert!(stack.resize_item(2, 8, 8));
+        if let Annotation::SolidRedact { w, h, .. } = stack.items()[2] {
+            assert_eq!((w, h), (20, 20));
+        } else {
+            panic!("expected SolidRedact at index 2");
+        }
+        let removed = stack.remove_item(2);
+        assert!(removed.is_some());
+        assert_eq!(stack.len(), 4);
+
+        // Multi-spotlight preview must union both holes without dimming the first spotlight
+        let white = CapturedImage::from_solid(60, 60, 0, 0, [200, 200, 200, 255]).unwrap();
+        let mut s_stack = AnnotationStack::new();
+        s_stack.push(Annotation::Spotlight {
+            x: 5,
+            y: 5,
+            w: 15,
+            h: 15,
+            dim_alpha: 160,
+        });
+        let prev_spot = Annotation::Spotlight {
+            x: 35,
+            y: 35,
+            w: 15,
+            h: 15,
+            dim_alpha: 160,
+        };
+        let rendered = s_stack.render_onto_with_preview(&white, Some(&prev_spot));
+        assert_eq!(rendered.pixel_rgba(10, 10), Some([200, 200, 200, 255]));
+        assert_eq!(rendered.pixel_rgba(40, 40), Some([200, 200, 200, 255]));
+        assert!(rendered.pixel_rgba(0, 0).unwrap()[0] < 100);
     }
 }
