@@ -186,23 +186,34 @@ fn capture_single_output(adapter: &IDXGIAdapter1, output1: &IDXGIOutput1) -> Res
     let dupl: IDXGIOutputDuplication = unsafe { output1.DuplicateOutput(&device) }
         .context("IDXGIOutput1::DuplicateOutput failed")?;
 
-    // Retry 1-2 short ticks (16 ms) on DXGI_ERROR_WAIT_TIMEOUT for static desktops.
+    // Acquire a genuinely presented desktop frame.
+    // Right after `DuplicateOutput`, Windows frequently returns S_OK with
+    // `LastPresentTime == 0 && AccumulatedFrames == 0` (pointer-only or uninitialized
+    // all-black surface). Skip those dummy frames and bail to GDI fallback if no real
+    // frame arrives within a few short ticks (common on completely static desktops).
     let mut acquired_resource: Option<IDXGIResource> = None;
-    for attempt in 0..3 {
+    for attempt in 0..4 {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_resource: Option<IDXGIResource> = None;
-        match unsafe { dupl.AcquireNextFrame(16, &mut frame_info, &mut desktop_resource) } {
+        match unsafe { dupl.AcquireNextFrame(25, &mut frame_info, &mut desktop_resource) } {
             Ok(()) => {
-                if desktop_resource.is_some() {
+                let has_presented =
+                    frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
+                if has_presented && desktop_resource.is_some() {
                     acquired_resource = desktop_resource;
                     break;
                 }
+                drop(desktop_resource);
                 unsafe {
                     let _ = dupl.ReleaseFrame();
                 }
+                if attempt == 3 {
+                    bail!("DXGI AcquireNextFrame returned no presented desktop frame");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(16));
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                if attempt == 2 {
+                if attempt == 3 {
                     bail!("DXGI_ERROR_WAIT_TIMEOUT after retries");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(16));

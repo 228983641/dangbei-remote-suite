@@ -260,14 +260,44 @@ pub fn ensure_per_monitor_dpi_aware() {
     }
 }
 
+/// Fast sampled check to detect an uninitialized all-black DXGI desktop frame.
+pub fn is_effectively_all_black(img: &CapturedImage) -> bool {
+    if img.width == 0 || img.height == 0 || img.rgba.len() < 4 {
+        return true;
+    }
+    let step_x = (img.width / 16).max(1);
+    let step_y = (img.height / 16).max(1);
+    let mut y = 0u32;
+    while y < img.height {
+        let mut x = 0u32;
+        while x < img.width {
+            if let Some([r, g, b, _]) = img.pixel_rgba(x, y)
+                && (r != 0 || g != 0 || b != 0)
+            {
+                return false;
+            }
+            x = x.saturating_add(step_x);
+        }
+        y = y.saturating_add(step_y);
+    }
+    // Also check the center pixel explicitly in case grid steps missed it.
+    if let Some([r, g, b, _]) = img.pixel_rgba(img.width / 2, img.height / 2)
+        && (r != 0 || g != 0 || b != 0)
+    {
+        return false;
+    }
+    true
+}
+
 /// Capture the entire virtual screen across all monitors.
 /// Tries DXGI Desktop Duplication first (dropping all D3D11/DXGI COM resources immediately),
-/// and falls back seamlessly to GDI BitBlt on timeout, RDP, secure desktop, or ACCESS_LOST.
+/// and falls back seamlessly to GDI BitBlt on timeout, uninitialized all-black frame, RDP,
+/// secure desktop, or ACCESS_LOST.
 pub fn capture_virtual_screen() -> Result<CapturedImage> {
     ensure_per_monitor_dpi_aware();
     match dxgi::capture_virtual_screen_dxgi() {
-        Ok(img) => Ok(img),
-        Err(_dxgi_err) => gdi::capture_virtual_screen_gdi(),
+        Ok(img) if !is_effectively_all_black(&img) => Ok(img),
+        Ok(_) | Err(_) => gdi::capture_virtual_screen_gdi(),
     }
 }
 
@@ -279,8 +309,8 @@ pub fn capture_region(rect: ScreenRect) -> Result<CapturedImage> {
     }
     ensure_per_monitor_dpi_aware();
     match dxgi::capture_virtual_screen_dxgi() {
-        Ok(img) => img.crop(r),
-        Err(_) => gdi::capture_region_gdi(r),
+        Ok(img) if !is_effectively_all_black(&img) => img.crop(r),
+        Ok(_) | Err(_) => gdi::capture_region_gdi(r),
     }
 }
 
@@ -454,6 +484,17 @@ mod tests {
     }
 
     #[test]
+    fn test_is_effectively_all_black_detection() {
+        let black = CapturedImage::from_solid(64, 64, 0, 0, [0, 0, 0, 255]).unwrap();
+        assert!(is_effectively_all_black(&black));
+
+        let mut single_px = black.clone();
+        let center_idx = (32 * 64 + 32) * 4;
+        single_px.rgba[center_idx] = 12;
+        assert!(!is_effectively_all_black(&single_px));
+    }
+
+    #[test]
     fn test_capture_virtual_screen_and_gdi() {
         let gdi_img = gdi::capture_virtual_screen_gdi().expect("gdi capture");
         assert!(gdi_img.width > 0 && gdi_img.height > 0);
@@ -468,6 +509,12 @@ mod tests {
             virt_img.rgba.len(),
             (virt_img.width as usize) * (virt_img.height as usize) * 4
         );
+        if !is_effectively_all_black(&gdi_img) {
+            assert!(
+                !is_effectively_all_black(&virt_img),
+                "capture_virtual_screen returned all-black while GDI desktop is non-black"
+            );
+        }
     }
 
     #[test]

@@ -213,7 +213,22 @@ impl GdiCache {
         let back_prev = unsafe { SelectObject(back_dc, HGDIOBJ(back_bmp.0)) };
 
         let font = unsafe {
-            CreateFontW(13, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"))
+            CreateFontW(
+                14,
+                0,
+                0,
+                0,
+                500,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                w!("Microsoft YaHei UI"),
+            )
         };
 
         Ok(Self {
@@ -499,41 +514,41 @@ impl OverlayState {
 
     fn toolbar_buttons(&self, sel: ScreenRect) -> Vec<ToolbarButton> {
         let row1: &[(ToolbarBtnId, &str, i32)] = &[
-            (ToolbarBtnId::Tool(ToolMode::Select), "Sel", 30),
-            (ToolbarBtnId::Tool(ToolMode::Rect), "Rect", 36),
-            (ToolbarBtnId::Tool(ToolMode::RoundedRect), "RRect", 42),
-            (ToolbarBtnId::Tool(ToolMode::Ellipse), "Oval", 36),
-            (ToolbarBtnId::Tool(ToolMode::Arrow), "Arr", 32),
-            (ToolbarBtnId::Tool(ToolMode::CurvedArrow), "CArr", 38),
-            (ToolbarBtnId::Tool(ToolMode::Freehand), "Pen", 32),
-            (ToolbarBtnId::Tool(ToolMode::Highlight), "Hi", 26),
-            (ToolbarBtnId::Tool(ToolMode::Spotlight), "Spot", 36),
-            (ToolbarBtnId::Tool(ToolMode::Mosaic), "Mos", 34),
-            (ToolbarBtnId::Tool(ToolMode::GaussianBlur), "Blur", 34),
-            (ToolbarBtnId::Tool(ToolMode::SolidRedact), "Mask", 38),
-            (ToolbarBtnId::Tool(ToolMode::Text), "Txt", 30),
-            (ToolbarBtnId::Tool(ToolMode::StepBadge), "123", 32),
-            (ToolbarBtnId::Tool(ToolMode::Ruler), "Rul", 30),
-            (ToolbarBtnId::Tool(ToolMode::Laser), "Las", 30),
+            (ToolbarBtnId::Tool(ToolMode::Select), "选择", 38),
+            (ToolbarBtnId::Tool(ToolMode::Rect), "矩形", 38),
+            (ToolbarBtnId::Tool(ToolMode::RoundedRect), "圆角", 38),
+            (ToolbarBtnId::Tool(ToolMode::Ellipse), "椭圆", 38),
+            (ToolbarBtnId::Tool(ToolMode::Arrow), "箭头", 38),
+            (ToolbarBtnId::Tool(ToolMode::CurvedArrow), "曲线", 38),
+            (ToolbarBtnId::Tool(ToolMode::Freehand), "画笔", 38),
+            (ToolbarBtnId::Tool(ToolMode::Highlight), "高亮", 38),
+            (ToolbarBtnId::Tool(ToolMode::Spotlight), "聚光", 38),
+            (ToolbarBtnId::Tool(ToolMode::Mosaic), "马赛克", 48),
+            (ToolbarBtnId::Tool(ToolMode::GaussianBlur), "模糊", 38),
+            (ToolbarBtnId::Tool(ToolMode::SolidRedact), "遮挡", 38),
+            (ToolbarBtnId::Tool(ToolMode::Text), "文字", 38),
+            (ToolbarBtnId::Tool(ToolMode::StepBadge), "序号", 38),
+            (ToolbarBtnId::Tool(ToolMode::Ruler), "标尺", 38),
+            (ToolbarBtnId::Tool(ToolMode::Laser), "激光", 38),
         ];
 
         let mut row2: Vec<(ToolbarBtnId, &str, i32)> = Vec::with_capacity(24);
         for ci in 0..PALETTE_COLORS.len() {
             row2.push((ToolbarBtnId::Color(ci), "", 18));
         }
-        row2.push((ToolbarBtnId::Stroke(2), "S", 20));
-        row2.push((ToolbarBtnId::Stroke(4), "M", 20));
-        row2.push((ToolbarBtnId::Stroke(7), "L", 20));
-        row2.push((ToolbarBtnId::MultiToggle, "Multi", 40));
-        row2.push((ToolbarBtnId::Undo, "Undo", 38));
-        row2.push((ToolbarBtnId::Redo, "Redo", 38));
-        row2.push((ToolbarBtnId::DeleteAnn, "Del", 30));
-        row2.push((ToolbarBtnId::Pin, "Pin", 32));
-        row2.push((ToolbarBtnId::Ocr, "OCR", 34));
-        row2.push((ToolbarBtnId::Translate, "Trans", 42));
-        row2.push((ToolbarBtnId::Save, "Save", 36));
-        row2.push((ToolbarBtnId::Copy, "Copy", 38));
-        row2.push((ToolbarBtnId::Cancel, "X", 22));
+        row2.push((ToolbarBtnId::Stroke(2), "细", 24));
+        row2.push((ToolbarBtnId::Stroke(4), "中", 24));
+        row2.push((ToolbarBtnId::Stroke(7), "粗", 24));
+        row2.push((ToolbarBtnId::MultiToggle, "多区", 38));
+        row2.push((ToolbarBtnId::Undo, "撤销", 38));
+        row2.push((ToolbarBtnId::Redo, "重做", 38));
+        row2.push((ToolbarBtnId::DeleteAnn, "删除", 38));
+        row2.push((ToolbarBtnId::Pin, "贴图", 38));
+        row2.push((ToolbarBtnId::Ocr, "OCR", 38));
+        row2.push((ToolbarBtnId::Translate, "翻译", 38));
+        row2.push((ToolbarBtnId::Save, "保存", 38));
+        row2.push((ToolbarBtnId::Copy, "复制", 42));
+        row2.push((ToolbarBtnId::Cancel, "×", 24));
 
         let bar_h = 28;
         let max_w = self.captured.width as i32;
@@ -1998,9 +2013,23 @@ unsafe fn draw_magnifier(
     };
     let mag_x = mx + (box_w - mag_size) / 2;
     unsafe {
-        let bg = CreateSolidBrush(COLORREF(0x00201C1A));
-        FillRect(back, &bg_rc, bg);
+        let bg = CreateSolidBrush(COLORREF(0x0028201B));
+        let border_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0052463D));
+        let prev_bp = SelectObject(back, HGDIOBJ(border_pen.0));
+        let prev_bb = SelectObject(back, HGDIOBJ(bg.0));
+        let _ = RoundRect(
+            back,
+            bg_rc.left,
+            bg_rc.top,
+            bg_rc.right,
+            bg_rc.bottom,
+            10,
+            10,
+        );
+        SelectObject(back, prev_bb);
+        SelectObject(back, prev_bp);
         let _ = DeleteObject(HGDIOBJ(bg.0));
+        let _ = DeleteObject(HGDIOBJ(border_pen.0));
 
         SetStretchBltMode(back, COLORONCOLOR);
         let _ = StretchBlt(
@@ -2031,7 +2060,7 @@ unsafe fn draw_magnifier(
             .pixel_rgba(cx as u32, cy as u32)
             .unwrap_or([0, 0, 0, 255]);
         let line1 = format!("{} ({},{},{})", format_pixel_hex(px), px[0], px[1], px[2]);
-        let line2 = "[C] Copy HEX";
+        let line2 = "[C] 复制色值";
         let line1_rc = RECT {
             left: mx,
             top: my + mag_size + 4,
