@@ -114,9 +114,10 @@ fn draw_key_card(
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
             let name_w = 50.0_f32;
+            let row_h = 44.0_f32;
             let slots_total_w = (inner_w - name_w - 6.0).max(150.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
                 let name_color = match btn_id {
@@ -126,7 +127,7 @@ fn draw_key_card(
                 };
                 let name_resp = ui
                     .allocate_ui_with_layout(
-                        Vec2::new(name_w, 38.0),
+                        Vec2::new(name_w, row_h),
                         egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                         |ui| {
                             ui.add(
@@ -148,21 +149,27 @@ fn draw_key_card(
                 }
 
                 if btn_id == "voice" {
-                    egui::Frame::NONE
-                        .fill(STATUS_OK_BG)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.set_min_width((slots_total_w - 16.0).max(120.0));
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new("按住说话 · 40ms 实时语音流")
-                                        .size(11.3)
-                                        .strong()
-                                        .color(STATUS_OK),
-                                );
-                            });
-                        });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(slots_total_w, row_h),
+                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        |ui| {
+                            egui::Frame::NONE
+                                .fill(STATUS_OK_BG)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width((slots_total_w - 16.0).max(120.0));
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new("按住说话 · 40ms 实时语音流")
+                                                .size(11.3)
+                                                .strong()
+                                                .color(STATUS_OK),
+                                        );
+                                    });
+                                });
+                        },
+                    );
                 } else {
                     let sv = state
                         .config
@@ -191,10 +198,10 @@ fn draw_key_card(
                     ] {
                         let is_set = !val.is_empty() && val != "none";
                         ui.allocate_ui_with_layout(
-                            Vec2::new(slot_w, 38.0),
+                            Vec2::new(slot_w, row_h),
                             egui::Layout::top_down(egui::Align::Center),
                             |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.spacing_mut().item_spacing.y = 3.0;
                                 ui.label(
                                     RichText::new(gesture_lbl)
                                         .size(10.0)
