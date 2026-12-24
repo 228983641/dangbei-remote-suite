@@ -336,6 +336,7 @@ pub fn toggle_screen_power() {
 }
 
 static BLACKOUT_HWND: OnceLock<Mutex<Option<isize>>> = OnceLock::new();
+static BLACKOUT_CREATED_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static BLACKOUT_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn blackout_wndproc(
@@ -358,8 +359,16 @@ unsafe extern "system" fn blackout_wndproc(
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 == 0x1B => {
-            unsafe {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            let too_soon = BLACKOUT_CREATED_AT
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| *g)
+                .map(|t| t.elapsed() < Duration::from_millis(220))
+                .unwrap_or(false);
+            if !too_soon {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
             }
             LRESULT(0)
         }
@@ -434,6 +443,8 @@ pub fn toggle_blackout_overlay() -> bool {
             {
                 let slot = BLACKOUT_HWND.get_or_init(|| Mutex::new(None));
                 *slot.lock().unwrap() = Some(hwnd.0 as isize);
+                let ts = BLACKOUT_CREATED_AT.get_or_init(|| Mutex::new(None));
+                *ts.lock().unwrap() = Some(Instant::now());
             }
 
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW);

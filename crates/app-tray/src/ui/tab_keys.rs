@@ -9,9 +9,10 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke, Vec2};
 use crate::ui::UiState;
 use crate::ui::remote_svg::draw_dangbei_remote;
 use crate::ui::theme::{
-    ACCENT_CYAN, ACCENT_SOFT, BG_CARD, BG_ELEVATED, BORDER_SUBTLE, M3_ON_PRIMARY_CONTAINER,
-    M3_PRIMARY_CONTAINER, STATUS_OK, STATUS_OK_BG, STATUS_WARN, STATUS_WARN_BG, TEXT_MUTED,
-    TEXT_PRIMARY, card_frame, m3_filled_card, pill_badge, primary_button, tonal_button,
+    ACCENT_CYAN, BG_CARD, BG_ELEVATED, BORDER_SUBTLE, M3_HERO_BG, M3_ON_PRIMARY_CONTAINER,
+    M3_PRIMARY, M3_PRIMARY_CONTAINER, M3_SURFACE_LOWEST, SECTION_GAP, STATUS_OK, STATUS_OK_BG,
+    STATUS_WARN, STATUS_WARN_BG, TEXT_MUTED, TEXT_PRIMARY, card_frame, compact_tonal_button,
+    m3_filled_card, outlined_button, page_header_banner, pill_badge, primary_button, tonal_button,
 };
 
 const LEFT_KEYS: [&str; 7] = ["power", "up", "left", "down", "back", "home", "vol_down"];
@@ -98,8 +99,8 @@ fn draw_key_card(
     col_width: f32,
 ) -> (bool, Option<&'static str>, bool, Pos2) {
     let selected = state.selected_button_id == btn_id;
-    let border_col = if selected { ACCENT_CYAN } else { BORDER_SUBTLE };
-    let bg_col = if selected { ACCENT_SOFT } else { BG_CARD };
+    let border_col = if selected { M3_PRIMARY } else { BORDER_SUBTLE };
+    let bg_col = if selected { M3_HERO_BG } else { BG_CARD };
     let mut clicked_gesture: Option<&'static str> = None;
     let mut name_clicked = false;
 
@@ -107,34 +108,37 @@ fn draw_key_card(
         .fill(bg_col)
         .stroke(Stroke::new(if selected { 1.6 } else { 1.0 }, border_col))
         .corner_radius(CornerRadius::same(14))
-        .inner_margin(egui::Margin::symmetric(10, 7))
+        .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
-            ui.set_min_width((col_width - 22.0).max(200.0));
-            let inner_w = (col_width - 22.0).max(200.0);
-            let name_w = 56.0_f32;
-            let slots_total_w = (inner_w - name_w - 8.0).max(150.0);
+            let inner_w = (col_width - 18.0).max(200.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            let name_w = 50.0_f32;
+            let slots_total_w = (inner_w - name_w - 6.0).max(150.0);
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
                 let name_color = match btn_id {
-                    "side_red" => Color32::from_rgb(220, 38, 38),
+                    "side_red" => Color32::from_rgb(200, 36, 36),
                     "voice" => ACCENT_CYAN,
                     _ => TEXT_PRIMARY,
                 };
                 let name_resp = ui
                     .allocate_ui_with_layout(
-                        Vec2::new(name_w, 36.0),
+                        Vec2::new(name_w, 38.0),
                         egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                         |ui| {
                             ui.add(
                                 egui::Button::new(
                                     RichText::new(short_btn_name(btn_id))
-                                        .size(12.2)
+                                        .size(11.6)
                                         .strong()
                                         .color(name_color),
                                 )
                                 .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
+                                .stroke(Stroke::NONE)
+                                .wrap_mode(egui::TextWrapMode::Extend),
                             )
                         },
                     )
@@ -146,14 +150,14 @@ fn draw_key_card(
                 if btn_id == "voice" {
                     egui::Frame::NONE
                         .fill(STATUS_OK_BG)
-                        .corner_radius(CornerRadius::same(7))
+                        .corner_radius(CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.set_min_width((slots_total_w - 16.0).max(120.0));
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new("按住说话 · 40ms 实时语音流")
-                                        .size(11.5)
+                                        .size(11.3)
                                         .strong()
                                         .color(STATUS_OK),
                                 );
@@ -179,7 +183,7 @@ fn draw_key_card(
                         .map(String::as_str)
                         .unwrap_or("none");
 
-                    let slot_w = ((slots_total_w - 8.0) / 3.0).max(52.0);
+                    let slot_w = ((slots_total_w - 8.0) / 3.0).max(56.0);
                     for (gesture_key, gesture_lbl, val) in [
                         ("single", "单击", sv),
                         ("double", "双击", dv),
@@ -196,28 +200,46 @@ fn draw_key_card(
                                         .size(10.0)
                                         .color(TEXT_MUTED),
                                 );
-                                let (pill_bg, val_col) = if is_set {
-                                    (M3_PRIMARY_CONTAINER, M3_ON_PRIMARY_CONTAINER)
+                                let (pill_bg, pill_stroke, val_col) = if is_set && selected {
+                                    (M3_PRIMARY, Stroke::NONE, Color32::WHITE)
+                                } else if is_set {
+                                    (
+                                        M3_PRIMARY_CONTAINER,
+                                        Stroke::NONE,
+                                        M3_ON_PRIMARY_CONTAINER,
+                                    )
+                                } else if selected {
+                                    (
+                                        M3_SURFACE_LOWEST,
+                                        Stroke::new(1.0, BORDER_SUBTLE),
+                                        Color32::from_rgb(100, 112, 128),
+                                    )
                                 } else {
-                                    (BG_ELEVATED, Color32::from_rgb(120, 130, 145))
+                                    (
+                                        BG_ELEVATED,
+                                        Stroke::NONE,
+                                        Color32::from_rgb(112, 122, 138),
+                                    )
                                 };
                                 let btn = egui::Button::new(
                                     RichText::new(short_action_label(val))
-                                        .size(11.0)
+                                        .size(10.6)
                                         .strong()
                                         .color(val_col),
                                 )
                                 .fill(pill_bg)
-                                .stroke(Stroke::NONE)
+                                .stroke(pill_stroke)
                                 .corner_radius(CornerRadius::same(8))
-                                .min_size(Vec2::new((slot_w - 6.0).max(46.0), 20.0));
+                                .wrap_mode(egui::TextWrapMode::Truncate)
+                                .min_size(Vec2::new((slot_w - 2.0).max(52.0), 21.0));
                                 if ui
                                     .add(btn)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(format!(
-                                        "点击设置「{}」的{}动作",
+                                        "点击设置「{}」的{}动作（当前：{}）",
                                         short_btn_name(btn_id),
-                                        gesture_lbl
+                                        gesture_lbl,
+                                        action_label(val)
                                     ))
                                     .clicked()
                                 {
@@ -240,27 +262,68 @@ fn draw_key_card(
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
-    // 1. M3 Filled Top Toolbar Card
+    // 1. Unified M3 Page Header Banner
+    let subtitle = if state.status.last_activity.is_empty() {
+        "点击任意按键卡片的「单击 / 双击 / 长按」胶囊即可一键改绑，支持 HBG RC 硬件码自动兼容与校准。"
+            .to_owned()
+    } else {
+        format!(
+            "最近按键活动：{}  ·  点击卡片胶囊即可改绑单击 / 双击 / 长按动作",
+            state.status.last_activity
+        )
+    };
+    let badge = if state.config.ai_key_mapping_enabled {
+        Some(("映射已启用", STATUS_OK, STATUS_OK_BG))
+    } else {
+        Some(("映射已暂停", STATUS_WARN, STATUS_WARN_BG))
+    };
+    let mut reset_defaults = false;
+    page_header_banner(ui, "遥控器按键映射", &subtitle, badge, |ui| {
+        if ui.add(tonal_button("恢复默认预设")).clicked() {
+            reset_defaults = true;
+        }
+    });
+
+    if reset_defaults {
+        let single = default_button_actions();
+        let mut dbl = default_button_double_actions();
+        let mut lng = default_button_long_actions();
+        // Explicitly set non-preset buttons to "none" so merge_json_objects clears stale bindings.
+        for b in &REMOTE_BUTTONS {
+            if !b.locked {
+                dbl.entry(b.id.to_owned())
+                    .or_insert_with(|| "none".to_owned());
+                lng.entry(b.id.to_owned())
+                    .or_insert_with(|| "none".to_owned());
+            }
+        }
+        state.config.button_actions = single.clone();
+        state.config.button_double_actions = dbl.clone();
+        state.config.button_long_actions = lng.clone();
+        state.send_config_patch(serde_json::json!({
+            "button_actions": single,
+            "button_double_actions": dbl,
+            "button_long_actions": lng,
+        }));
+    }
+
+    ui.add_space(SECTION_GAP);
+
+    // 2. M3 Filled Options Bar
     m3_filled_card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("当贝遥控器全按键映射")
-                    .size(15.5)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(10.0);
-
             let mut swallow_f5 = state.config.swallow_f5;
-            if ui.checkbox(&mut swallow_f5, "拦截语音键 F5 防刷新").changed() {
+            if ui.checkbox(&mut swallow_f5, "拦截语音键 F5 防误刷新").changed() {
                 state.config.swallow_f5 = swallow_f5;
                 state.send_config_patch(serde_json::json!({ "swallow_f5": swallow_f5 }));
             }
 
+            ui.add_space(12.0);
+
             let mut ai_enabled = state.config.ai_key_mapping_enabled;
             if ui
-                .checkbox(&mut ai_enabled, "启用全按键智能映射（屏蔽主页键/F6/F7 误触）")
+                .checkbox(&mut ai_enabled, "启用全按键智能映射（屏蔽主页键 / 返回键 / F6 / F7 误触）")
                 .changed()
             {
                 state.config.ai_key_mapping_enabled = ai_enabled;
@@ -268,35 +331,19 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                     "ai_key_mapping_enabled": ai_enabled
                 }));
             }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(tonal_button("恢复 AI 编程默认预设")).clicked() {
-                    let single = default_button_actions();
-                    let dbl = default_button_double_actions();
-                    let lng = default_button_long_actions();
-                    state.config.button_actions = single.clone();
-                    state.config.button_double_actions = dbl.clone();
-                    state.config.button_long_actions = lng.clone();
-                    state.send_config_patch(serde_json::json!({
-                        "button_actions": single,
-                        "button_double_actions": dbl,
-                        "button_long_actions": lng,
-                    }));
-                }
-            });
         });
     });
 
-    ui.add_space(12.0);
+    ui.add_space(SECTION_GAP);
 
-    // 2. Original 3-Column Visual Remote Studio Board (Left 7 Cards | Center White Remote | Right 7 Cards + Bezier Lines)
+    // 3. Original 3-Column Visual Remote Studio Board (Left 7 Cards | Center White Remote | Right 7 Cards + Bezier Lines)
     card_frame().show(ui, |ui| {
-        let total_w = ui.available_width().max(760.0);
+        let total_w = ui.available_width().max(720.0);
         ui.set_min_width(total_w);
 
-        let center_w = 216.0_f32;
-        let gap_w = 48.0_f32;
-        let side_col_w = ((total_w - center_w - gap_w * 2.0) / 2.0).max(240.0);
+        let center_w = 186.0_f32;
+        let gap_w = 24.0_f32;
+        let side_col_w = ((total_w - center_w - gap_w * 2.0) / 2.0).max(230.0);
 
         let mut card_anchors: HashMap<&'static str, (Pos2, bool)> = HashMap::with_capacity(14);
         let mut clicked_id: Option<String> = None;
@@ -425,9 +472,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
         }
     });
 
-    ui.add_space(12.0);
+    ui.add_space(SECTION_GAP);
 
-    // 3. Bottom Selected Button Config Editor Card (full width, clean horizontal layout)
+    // 4. Bottom Selected Button Config Editor Card (full width, clean horizontal layout)
     let btn_id = state.selected_button_id.clone();
     let btn_def = REMOTE_BUTTONS
         .iter()
@@ -449,18 +496,34 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                 .get(btn_def.id)
                 .map(String::as_str)
                 .unwrap_or(btn_def.default_code);
-            pill_badge(ui, &format!("硬件码：{code}"), TEXT_MUTED, BG_ELEVATED);
+            let code_badge = if btn_def.id == "back" && code == "cc:0x0224" {
+                "硬件码：cc:0x0224 / kbd:0x29".to_owned()
+            } else {
+                format!("硬件码：{code}")
+            };
+            pill_badge(ui, &code_badge, TEXT_MUTED, BG_ELEVATED);
 
             if !btn_def.locked {
+                let single_act = state
+                    .config
+                    .button_actions
+                    .get(btn_def.id)
+                    .cloned()
+                    .unwrap_or_else(|| "none".to_owned());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let is_learning = state.status.learning_button.as_deref() == Some(btn_def.id);
                     if is_learning {
-                        if ui.button("取消校准").clicked() {
+                        if ui.add(outlined_button("取消校准")).clicked() {
                             state.send_learn_button(None);
                         }
                         pill_badge(ui, "请按实体遥控器按键...", STATUS_WARN, STATUS_WARN_BG);
-                    } else if ui.button("学习 / 校准该键硬件码").clicked() {
+                    } else if ui.add(outlined_button("学习 / 校准硬件码")).clicked() {
                         state.send_learn_button(Some(btn_def.id.to_owned()));
+                    }
+                    if single_act != "none" && !single_act.is_empty() {
+                        if ui.add(tonal_button("测试单击动作")).clicked() {
+                            state.send_test_action(&single_act);
+                        }
                     }
                 });
             }
@@ -534,22 +597,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                 if ui.add(primary_button("区域截图")).clicked() {
                     apply_gesture_action(state, btn_def.id, "single", "screenshot_region");
                 }
-                if ui.add(tonal_button("截图 OCR")).clicked() {
+                if ui.add(compact_tonal_button("截图 OCR")).clicked() {
                     apply_gesture_action(state, btn_def.id, "single", "screenshot_ocr");
                 }
-                if ui.add(tonal_button("截图翻译")).clicked() {
+                if ui.add(compact_tonal_button("截图翻译")).clicked() {
                     apply_gesture_action(state, btn_def.id, "single", "screenshot_translate");
                 }
-                if ui.add(tonal_button("划词翻译")).clicked() {
+                if ui.add(compact_tonal_button("划词翻译")).clicked() {
                     apply_gesture_action(state, btn_def.id, "single", "selection_translate");
                 }
-                if ui.add(tonal_button("滚动长图")).clicked() {
+                if ui.add(compact_tonal_button("滚动长图")).clicked() {
                     apply_gesture_action(state, btn_def.id, "single", "screenshot_scroll");
                 }
-                if ui.add(tonal_button("录 GIF")).clicked() {
+                if ui.add(compact_tonal_button("录 GIF")).clicked() {
                     apply_gesture_action(state, btn_def.id, "single", "record_gif");
                 }
-                if ui.add(tonal_button("置顶贴图")).clicked() {
+                if ui.add(compact_tonal_button("置顶贴图")).clicked() {
                     apply_gesture_action(state, btn_def.id, "single", "pin_capture");
                 }
             });

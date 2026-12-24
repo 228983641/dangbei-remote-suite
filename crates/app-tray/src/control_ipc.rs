@@ -85,6 +85,9 @@ pub enum ControlRequest {
     TriggerCapture {
         action: String,
     },
+    TestAction {
+        action_id: String,
+    },
     FocusUi {
         tab: Option<String>,
     },
@@ -558,6 +561,10 @@ pub fn dispatch_control_request(req: ControlRequest, bridge: &Arc<HbgBridge>) ->
             bridge.trigger_suite_action(suite_act);
             ControlResponse::ok_empty()
         }
+        ControlRequest::TestAction { action_id } => {
+            bridge.dispatch_action(&action_id);
+            ControlResponse::ok_empty()
+        }
         ControlRequest::FocusUi { tab } => {
             bridge.focus_or_launch_ui(tab.as_deref());
             ControlResponse::ok_empty()
@@ -820,6 +827,16 @@ impl ControlPipeClient {
     pub fn trigger_capture(&self, action: &str) -> Result<()> {
         let resp = self.call(&ControlRequest::TriggerCapture {
             action: action.to_owned(),
+        })?;
+        if !resp.ok {
+            bail!("{}", resp.error.unwrap_or_else(|| "RPC failed".to_owned()));
+        }
+        Ok(())
+    }
+
+    pub fn test_action(&self, action_id: &str) -> Result<()> {
+        let resp = self.call(&ControlRequest::TestAction {
+            action_id: action_id.to_owned(),
         })?;
         if !resp.ok {
             bail!("{}", resp.error.unwrap_or_else(|| "RPC failed".to_owned()));

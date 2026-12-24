@@ -8,8 +8,9 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC,
     DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GdiFlush, GetDC, HBITMAP, HDC, HFONT,
-    HGDIOBJ, HPEN, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, ReleaseDC, SRCCOPY,
-    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
+    HGDIOBJ, HPEN, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_NULL, PS_SOLID, ReleaseDC,
+    RoundRect, SRCCOPY, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -335,6 +336,7 @@ struct OverlayState {
     next_step_badge: u32,
     laser_trail: Vec<(i32, i32, Instant)>,
     cursor_local: POINT,
+    created_at: Instant,
     gdi: Option<GdiCache>,
     result_slot: Arc<Mutex<Option<OverlayResult>>>,
 }
@@ -366,6 +368,7 @@ impl OverlayState {
             next_step_badge: 1,
             laser_trail: Vec::new(),
             cursor_local: POINT { x: 0, y: 0 },
+            created_at: Instant::now(),
             gdi: None,
             result_slot,
         }
@@ -1461,6 +1464,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
 
                 if vk == VK_ESCAPE.0 {
+                    // Ignore trailing hardware VK_ESCAPE within 220ms of opening (e.g. Dangbei
+                    // remote Back key sends HID kbd:0x29 which Windows also translates to Esc).
+                    if state.created_at.elapsed() < Duration::from_millis(220) {
+                        return LRESULT(0);
+                    }
                     let _ = state.finalize_action(OverlayAction::Cancel);
                     unsafe {
                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -1790,45 +1798,72 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                         right: (norm.left + 128).min(w),
                         bottom: badge_y + 20,
                     };
-                    let bg = CreateSolidBrush(COLORREF(0x0024201E));
-                    FillRect(back, &badge_rc, bg);
+                    let no_pen = CreatePen(PS_NULL, 0, COLORREF(0));
+                    let bg = CreateSolidBrush(COLORREF(0x0028201B)); // M3 Dark Surface #1B2028
+                    let prev_pen = SelectObject(back, HGDIOBJ(no_pen.0));
+                    let prev_br = SelectObject(back, HGDIOBJ(bg.0));
+                    let _ = RoundRect(
+                        back,
+                        badge_rc.left,
+                        badge_rc.top,
+                        badge_rc.right,
+                        badge_rc.bottom,
+                        8,
+                        8,
+                    );
+                    SelectObject(back, prev_br);
+                    SelectObject(back, prev_pen);
                     let _ = DeleteObject(HGDIOBJ(bg.0));
                     draw_label(back, gdi.font, &badge_rc, &dim_text, COLORREF(0x00FFFFFF));
 
-                    // M3 Floating Toolbar (B1)
+                    // M3 Dark Tonal Floating Toolbar (B1)
                     let btns = state.toolbar_buttons(norm);
                     if !btns.is_empty() {
                         let min_l = btns.iter().map(|b| b.rect.left).min().unwrap();
                         let min_t = btns.iter().map(|b| b.rect.top).min().unwrap();
                         let max_r = btns.iter().map(|b| b.rect.right).max().unwrap();
                         let max_b = btns.iter().map(|b| b.rect.bottom).max().unwrap();
-                        let bar_rc = RECT {
-                            left: min_l - 4,
-                            top: min_t - 3,
-                            right: max_r + 4,
-                            bottom: max_b + 3,
-                        };
-                        let bar_bg = CreateSolidBrush(COLORREF(0x00282320));
-                        FillRect(back, &bar_rc, bar_bg);
+                        let bar_bg = CreateSolidBrush(COLORREF(0x0028201B)); // #1B2028
+                        let bar_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0052463D));
+                        let pp = SelectObject(back, HGDIOBJ(bar_pen.0));
+                        let pb = SelectObject(back, HGDIOBJ(bar_bg.0));
+                        let _ = RoundRect(back, min_l - 6, min_t - 4, max_r + 6, max_b + 4, 12, 12);
+                        SelectObject(back, pb);
+                        SelectObject(back, pp);
                         let _ = DeleteObject(HGDIOBJ(bar_bg.0));
+                        let _ = DeleteObject(HGDIOBJ(bar_pen.0));
                     }
                     for btn in &btns {
                         match btn.id {
                             ToolbarBtnId::Color(ci) => {
                                 let c = PALETTE_COLORS[ci];
                                 let sw_brush = CreateSolidBrush(rgba_to_colorref(c));
-                                FillRect(back, &btn.rect, sw_brush);
+                                let pp = SelectObject(back, HGDIOBJ(no_pen.0));
+                                let pb = SelectObject(back, HGDIOBJ(sw_brush.0));
+                                let _ = RoundRect(
+                                    back,
+                                    btn.rect.left,
+                                    btn.rect.top,
+                                    btn.rect.right,
+                                    btn.rect.bottom,
+                                    6,
+                                    6,
+                                );
+                                SelectObject(back, pb);
+                                SelectObject(back, pp);
                                 let _ = DeleteObject(HGDIOBJ(sw_brush.0));
                                 if ci == state.active_color_idx {
                                     let pen = CreatePen(PS_SOLID, 2, COLORREF(0x00FFFFFF));
                                     let pp = SelectObject(back, HGDIOBJ(pen.0));
                                     let pb = SelectObject(back, null_brush);
-                                    let _ = windows::Win32::Graphics::Gdi::Rectangle(
+                                    let _ = RoundRect(
                                         back,
                                         btn.rect.left,
                                         btn.rect.top,
                                         btn.rect.right,
                                         btn.rect.bottom,
+                                        6,
+                                        6,
                                     );
                                     SelectObject(back, pb);
                                     SelectObject(back, pp);
@@ -1840,22 +1875,27 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                                     || matches!(btn.id, ToolbarBtnId::Stroke(s) if s == state.stroke_width)
                                     || (btn.id == ToolbarBtnId::MultiToggle && state.multi_region_mode);
                                 let btn_col = if active {
-                                    COLORREF(0x00E8731A)
+                                    COLORREF(0x00D0570B) // M3 Primary Blue #0B57D0
                                 } else if matches!(btn.id, ToolbarBtnId::Copy) {
-                                    COLORREF(0x005E9C3C)
+                                    COLORREF(0x002E6C14) // M3 Success Green #146C2E
                                 } else if matches!(btn.id, ToolbarBtnId::Cancel) {
-                                    COLORREF(0x003B33A8)
+                                    COLORREF(0x001E26B3) // M3 Error Red #B3261E
                                 } else {
-                                    COLORREF(0x003E3834)
+                                    COLORREF(0x003D322B) // M3 Dark Surface Container
                                 };
                                 let b_brush = CreateSolidBrush(btn_col);
                                 let mut brc = btn.rect;
-                                FillRect(back, &brc, b_brush);
+                                let pp = SelectObject(back, HGDIOBJ(no_pen.0));
+                                let pb = SelectObject(back, HGDIOBJ(b_brush.0));
+                                let _ = RoundRect(back, brc.left, brc.top, brc.right, brc.bottom, 8, 8);
+                                SelectObject(back, pb);
+                                SelectObject(back, pp);
                                 let _ = DeleteObject(HGDIOBJ(b_brush.0));
                                 draw_label(back, gdi.font, &mut brc, btn.label, COLORREF(0x00FFFFFF));
                             }
                         }
                     }
+                    let _ = DeleteObject(HGDIOBJ(no_pen.0));
                 }
             }
         }

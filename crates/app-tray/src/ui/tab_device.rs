@@ -1,12 +1,13 @@
 use core_proto::ime_profiles::find_ime_preset;
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Vec2};
+use eframe::egui::{self, CornerRadius, Pos2, Rect, RichText, Vec2};
 
 use crate::diagnostics::open_bluetooth_settings;
 use crate::ui::theme::{
-    M3_ON_PRIMARY_CONTAINER, M3_ON_SURFACE, M3_ON_SURFACE_VARIANT, M3_PRIMARY,
-    M3_PRIMARY_CONTAINER, M3_SURFACE_CONTAINER, M3_SURFACE_LOWEST, STATUS_ERR, STATUS_ERR_BG,
-    STATUS_OK, STATUS_OK_BG, STATUS_WARN, STATUS_WARN_BG, card_frame, danger_soft_button,
-    pill_badge, primary_button, status_badge, tonal_button,
+    M3_HERO_BG, M3_HERO_SUB, M3_ON_PRIMARY_CONTAINER, M3_ON_SURFACE, M3_ON_SURFACE_VARIANT,
+    M3_PRIMARY, M3_PRIMARY_CONTAINER, M3_SURFACE_CONTAINER, M3_SURFACE_LOWEST, SECTION_GAP,
+    STATUS_ERR, STATUS_ERR_BG, STATUS_OK, STATUS_OK_BG, STATUS_WARN, STATUS_WARN_BG, alert_banner,
+    card_frame, danger_soft_button, outlined_button, pill_badge, primary_button, status_badge,
+    tonal_button,
 };
 use crate::ui::{UiState, UiTab};
 
@@ -105,19 +106,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
         .map(|p| p.name)
         .unwrap_or("微信输入法");
 
-    // 1. M3 Tonal Hero Banner (Primary Container Surface, 24px Extra-Large corner radius)
+    // 1. M3 Tonal Hero Banner (Unified 20px corner radius)
     egui::Frame::NONE
-        .fill(Color32::from_rgb(232, 240, 254))
-        .corner_radius(CornerRadius::same(24))
-        .inner_margin(egui::Margin::symmetric(24, 20))
+        .fill(M3_HERO_BG)
+        .corner_radius(CornerRadius::same(20))
+        .inner_margin(egui::Margin::symmetric(22, 16))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("当贝无线麦与截图套件")
-                                .size(20.0)
+                                .size(19.0)
                                 .strong()
                                 .color(M3_ON_PRIMARY_CONTAINER),
                         );
@@ -128,7 +130,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                             pill_badge(ui, "○ 已停止", STATUS_WARN, STATUS_WARN_BG);
                         }
                     });
-                    ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!(
                             "当前输入法：{}  ·  语音帧 {}  ·  按键包 {}  ·  {}",
@@ -141,8 +142,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                                 &status.last_activity
                             },
                         ))
-                        .size(12.5)
-                        .color(Color32::from_rgb(31, 61, 108)),
+                        .size(12.3)
+                        .color(M3_HERO_SUB),
                     );
                 });
 
@@ -161,16 +162,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
 
             if !status.last_error.is_empty() {
                 ui.add_space(10.0);
-                pill_badge(
-                    ui,
-                    &format!("异常：{}", status.last_error),
-                    STATUS_ERR,
-                    STATUS_ERR_BG,
-                );
+                alert_banner(ui, true, &format!("异常：{}", status.last_error));
             }
         });
 
-    ui.add_space(16.0);
+    ui.add_space(SECTION_GAP);
 
     // 2. M3 5-Step Connection Diagnostics Card
     card_frame().show(ui, |ui| {
@@ -216,7 +212,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
             bt_desc,
             true,
             |ui| {
-                if ui.button("蓝牙设置").clicked() {
+                if ui.add(outlined_button("蓝牙设置")).clicked() {
                     let _ = open_bluetooth_settings();
                 }
                 if diag.remote_connected {
@@ -298,10 +294,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
             },
         );
 
+        let wav_ready = !status.mic_test_wav_path.is_empty()
+            && std::path::Path::new(&status.mic_test_wav_path).exists()
+            && !status.mic_test_recording;
         draw_m3_step_row(
             ui,
             5,
-            !status.mic_test_wav_path.is_empty() && !status.mic_test_recording,
+            wav_ready,
             false,
             "话筒试听",
             "点击「开始测试」，按住当贝语音键说 3 秒话后松手验证解码清晰度。",
@@ -309,14 +308,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
             |ui| {
                 if status.mic_test_recording {
                     pill_badge(ui, "正在试音录音...", STATUS_WARN, STATUS_WARN_BG);
-                } else if ui.button("开始测试").clicked() {
+                } else if ui.add(outlined_button("开始测试")).clicked() {
                     state.send_start_mic_test();
                 }
             },
         );
     });
 
-    ui.add_space(16.0);
+    ui.add_space(SECTION_GAP);
 
     // 3. M3 Output Device Selection Card
     card_frame().show(ui, |ui| {

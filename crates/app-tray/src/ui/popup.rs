@@ -5,15 +5,17 @@ use std::thread;
 use anyhow::Result;
 use capture_win::{copy_text, ensure_per_monitor_dpi_aware, render_text_card};
 use core_proto::config::AppConfig;
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, CornerRadius, RichText};
 use ocr_engine::{QrCodeResult, ocr_lines_to_csv, ocr_lines_to_markdown};
 use translator::{TranslateRequest, TranslatorRouter};
 
 use crate::bridge::LastOcrResult;
 use crate::control_ipc::ControlPipeClient;
 use crate::ui::theme::{
-    self, ACCENT_CYAN, M3_ON_PRIMARY_CONTAINER, M3_PRIMARY_CONTAINER, STATUS_ERR, STATUS_OK,
-    TEXT_MUTED, card_frame, m3_filter_chip, primary_button, tonal_button,
+    self, ACCENT_CYAN, M3_HERO_BG, M3_HERO_SUB, M3_ON_PRIMARY_CONTAINER, M3_ON_SURFACE,
+    M3_PRIMARY_CONTAINER, STATUS_ERR, STATUS_ERR_BG, STATUS_OK, STATUS_OK_BG, TEXT_MUTED,
+    card_frame, compact_outlined_button, compact_tonal_button, m3_filter_chip, outlined_button,
+    pill_badge, primary_button, tonal_button,
 };
 
 enum PopupEvt {
@@ -191,26 +193,43 @@ impl eframe::App for FloatingPopupApp {
             .frame(
                 egui::Frame::NONE
                     .fill(theme::M3_SURFACE)
-                    .inner_margin(egui::Margin::same(12)),
+                    .inner_margin(egui::Margin::same(14)),
             )
             .show(ui, |ui| {
-                // Header row
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("✨ 识别与翻译浮窗")
-                            .size(15.5)
-                            .strong()
-                            .color(theme::M3_ON_SURFACE),
-                    );
-                    ui.label(RichText::new(&self.meta_line).size(11.5).color(TEXT_MUTED));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Esc 关闭").clicked() {
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
+                // M3 Tonal Header Bar
+                egui::Frame::NONE
+                    .fill(M3_HERO_BG)
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    RichText::new("识别与翻译浮窗")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(M3_ON_PRIMARY_CONTAINER),
+                                );
+                                ui.label(
+                                    RichText::new(&self.meta_line)
+                                        .size(11.5)
+                                        .color(M3_HERO_SUB),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(outlined_button("Esc 关闭")).clicked() {
+                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                },
+                            );
+                        });
                     });
-                });
 
-                ui.add_space(6.0);
+                ui.add_space(10.0);
 
                 // Provider switcher + Target Lang + Re-translate
                 ui.horizontal_wrapped(|ui| {
@@ -224,9 +243,9 @@ impl eframe::App for FloatingPopupApp {
                             self.provider = val.to_owned();
                         }
                     }
-                    ui.label(RichText::new("目标:").size(12.0).color(TEXT_MUTED));
+                    ui.label(RichText::new("目标：").size(12.2).color(TEXT_MUTED));
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.target_lang).desired_width(64.0),
+                        egui::TextEdit::singleline(&mut self.target_lang).desired_width(76.0),
                     );
                     if ui
                         .add_enabled(!self.busy, primary_button("重新翻译"))
@@ -236,13 +255,13 @@ impl eframe::App for FloatingPopupApp {
                     }
                 });
 
-                // D2: QR Code results banner
+                // QR Code results banner
                 if !self.qr_codes.is_empty() {
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     egui::Frame::NONE
                         .fill(M3_PRIMARY_CONTAINER)
-                        .corner_radius(egui::CornerRadius::same(12))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             for (idx, qr) in self.qr_codes.iter().enumerate() {
@@ -253,11 +272,13 @@ impl eframe::App for FloatingPopupApp {
                                             .strong()
                                             .color(M3_ON_PRIMARY_CONTAINER),
                                     );
-                                    if ui.small_button("复制 QR").clicked() {
+                                    if ui.add(compact_outlined_button("复制 QR")).clicked() {
                                         let _ = copy_text(&qr.content);
                                         self.status_msg = "✓ 已复制二维码内容".to_owned();
                                     }
-                                    if qr.is_url && ui.small_button("打开链接").clicked() {
+                                    if qr.is_url
+                                        && ui.add(compact_tonal_button("打开链接")).clicked()
+                                    {
                                         open_url_in_browser(&qr.content);
                                     }
                                 });
@@ -265,19 +286,31 @@ impl eframe::App for FloatingPopupApp {
                         });
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
-                // Main editable Source & Translation cards
+                // Main editable Source & Translation card
                 card_frame().show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.columns(2, |cols| {
-                        cols[0].label(RichText::new("原文（可编辑）").size(12.5).strong());
+                        cols[0].label(
+                            RichText::new("原文（可编辑）")
+                                .size(12.8)
+                                .strong()
+                                .color(M3_ON_SURFACE),
+                        );
+                        cols[0].add_space(4.0);
                         cols[0].add_sized(
                             [cols[0].available_width(), 165.0],
                             egui::TextEdit::multiline(&mut self.source_text),
                         );
 
-                        cols[1].label(RichText::new("译文").size(12.5).strong().color(ACCENT_CYAN));
+                        cols[1].label(
+                            RichText::new("译文")
+                                .size(12.8)
+                                .strong()
+                                .color(ACCENT_CYAN),
+                        );
+                        cols[1].add_space(4.0);
                         cols[1].add_sized(
                             [cols[1].available_width(), 165.0],
                             egui::TextEdit::multiline(&mut self.translated_text),
@@ -285,14 +318,15 @@ impl eframe::App for FloatingPopupApp {
                     });
 
                     if !self.latex_formula.is_empty() {
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("LaTeX 公式:").size(12.5).strong());
-                            if ui.small_button("复制 LaTeX").clicked() {
+                            ui.label(RichText::new("LaTeX 公式").size(12.5).strong());
+                            if ui.add(compact_tonal_button("复制 LaTeX")).clicked() {
                                 let _ = copy_text(&self.latex_formula);
                                 self.status_msg = "✓ 已复制 LaTeX 公式".to_owned();
                             }
                         });
+                        ui.add_space(4.0);
                         ui.add_sized(
                             [ui.available_width(), 44.0],
                             egui::TextEdit::multiline(&mut self.latex_formula).code_editor(),
@@ -300,11 +334,12 @@ impl eframe::App for FloatingPopupApp {
                     }
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
                 // Bottom action strip
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(tonal_button("复制原文")).clicked() && !self.source_text.is_empty() {
+                    if ui.add(tonal_button("复制原文")).clicked() && !self.source_text.is_empty()
+                    {
                         let _ = copy_text(&self.source_text);
                         self.status_msg = "✓ 已复制原文".to_owned();
                     }
@@ -316,39 +351,41 @@ impl eframe::App for FloatingPopupApp {
                     }
                     if ui.add(tonal_button("置顶文本")).clicked() {
                         let txt = if !self.translated_text.trim().is_empty() {
-                            format!("{}\n---\n{}", self.source_text.trim(), self.translated_text.trim())
+                            format!(
+                                "{}\n---\n{}",
+                                self.source_text.trim(),
+                                self.translated_text.trim()
+                            )
                         } else {
                             self.source_text.clone()
                         };
-                        // Delegate to persistent tray daemon so the pinned card survives after
-                        // this ephemeral --popup process exits; fall back locally if daemon is down.
                         if ControlPipeClient::default().pin_text_card(&txt).is_ok() {
-                            self.status_msg = "📌 已置顶文本卡片（关闭浮窗后仍保留）".to_owned();
+                            self.status_msg = "✓ 已置顶文本卡片（关闭浮窗后仍保留）".to_owned();
                             self.error_msg.clear();
                         } else if let Ok(card) = render_text_card(&txt)
                             && let Ok(h) = capture_win::spawn_pin_window(card)
                         {
                             self.pin_handles.push(h);
-                            self.status_msg = "📌 已置顶文本卡片".to_owned();
+                            self.status_msg = "✓ 已置顶文本卡片".to_owned();
                             self.error_msg.clear();
                         } else {
                             self.error_msg = "置顶文本失败".to_owned();
                         }
                     }
                     if !self.lines.is_empty() {
-                        if ui.add(tonal_button("复制 Markdown 表格")).clicked() {
+                        if ui.add(compact_outlined_button("复制 Markdown 表格")).clicked() {
                             let md = ocr_lines_to_markdown(&self.lines);
                             let _ = copy_text(&md);
                             self.status_msg = "✓ 已复制 Markdown 表格".to_owned();
                         }
-                        if ui.add(tonal_button("复制 CSV")).clicked() {
+                        if ui.add(compact_outlined_button("复制 CSV")).clicked() {
                             let csv = ocr_lines_to_csv(&self.lines);
                             let _ = copy_text(&csv);
                             self.status_msg = "✓ 已复制 CSV 表格".to_owned();
                         }
                     }
                     if ui
-                        .add_enabled(!self.busy, tonal_button("公式→LaTeX"))
+                        .add_enabled(!self.busy, compact_outlined_button("公式转 LaTeX"))
                         .clicked()
                     {
                         self.trigger_formula_latex(ui.ctx());
@@ -356,12 +393,12 @@ impl eframe::App for FloatingPopupApp {
                 });
 
                 if !self.status_msg.is_empty() {
-                    ui.add_space(4.0);
-                    ui.colored_label(STATUS_OK, &self.status_msg);
+                    ui.add_space(6.0);
+                    pill_badge(ui, &self.status_msg, STATUS_OK, STATUS_OK_BG);
                 }
                 if !self.error_msg.is_empty() {
-                    ui.add_space(4.0);
-                    ui.colored_label(STATUS_ERR, &self.error_msg);
+                    ui.add_space(6.0);
+                    pill_badge(ui, &self.error_msg, STATUS_ERR, STATUS_ERR_BG);
                 }
             });
     }
@@ -386,11 +423,14 @@ pub fn run_floating_popup(file_path: Option<&str>) -> Result<()> {
     let record = LastOcrResult::load_from(&path).unwrap_or_default();
     let cfg = AppConfig::load_default();
 
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("当贝识别与翻译浮窗")
-        .with_inner_size([560.0, 440.0])
-        .with_min_inner_size([440.0, 320.0])
+        .with_inner_size([580.0, 460.0])
+        .with_min_inner_size([460.0, 340.0])
         .with_always_on_top();
+    if let Some(icon) = crate::ui::load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
 
     let options = eframe::NativeOptions {
         viewport,

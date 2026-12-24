@@ -59,6 +59,7 @@ impl UiTab {
 enum WorkerCmd {
     RefreshAll,
     RefreshStatus,
+    RefreshConfig,
     ListDevices(bool),
     StartService,
     StopService,
@@ -67,6 +68,7 @@ enum WorkerCmd {
     LearnButton(Option<String>),
     StartMicTest,
     TriggerCapture(String),
+    TestAction(String),
     RunOcr(String),
     RunTranslate {
         text: String,
@@ -133,6 +135,8 @@ pub struct UiState {
     pub model_progress: Option<DownloadProgress>,
     pub model_download_msg: String,
     pub toast_msg: String,
+    toast_at: Option<Instant>,
+    prev_learning_button: Option<String>,
     last_ui_seq: u64,
     last_poll: Instant,
     cmd_tx: Sender<WorkerCmd>,
@@ -179,6 +183,8 @@ impl UiState {
             model_progress: None,
             model_download_msg: String::new(),
             toast_msg: String::new(),
+            toast_at: None,
+            prev_learning_button: None,
             last_ui_seq: 0,
             last_poll: Instant::now(),
             cmd_tx,
@@ -244,10 +250,21 @@ impl UiState {
         let _ = self.cmd_tx.send(WorkerCmd::StartMicTest);
     }
 
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast_msg = msg.into();
+        self.toast_at = Some(Instant::now());
+    }
+
     pub fn send_trigger_capture(&self, action: &str) {
         let _ = self
             .cmd_tx
             .send(WorkerCmd::TriggerCapture(action.to_owned()));
+    }
+
+    pub fn send_test_action(&self, action_id: &str) {
+        let _ = self
+            .cmd_tx
+            .send(WorkerCmd::TestAction(action_id.to_owned()));
     }
 
     pub fn send_run_ocr(&mut self, path: String) {
@@ -311,10 +328,20 @@ impl UiState {
     }
 
     fn drain_events(&mut self) {
+        if let Some(at) = self.toast_at {
+            if at.elapsed() >= Duration::from_secs(4) {
+                self.toast_msg.clear();
+                self.toast_at = None;
+            }
+        }
         while let Ok(ev) = self.evt_rx.try_recv() {
             match ev {
                 WorkerEvt::Status(st, connected) => {
                     self.tray_connected = connected;
+                    if self.prev_learning_button.is_some() && st.learning_button.is_none() {
+                        let _ = self.cmd_tx.send(WorkerCmd::RefreshConfig);
+                    }
+                    self.prev_learning_button = st.learning_button.clone();
                     if st.requested_ui_seq > self.last_ui_seq {
                         self.last_ui_seq = st.requested_ui_seq;
                         if let Some(ref tab) = st.requested_ui_tab {
@@ -351,7 +378,7 @@ impl UiState {
                 }
                 WorkerEvt::FormulaOk { latex, provider } => {
                     self.ocr_latex_formula = latex;
-                    self.toast_msg = format!("✓ LaTeX 公式识别完成 ({provider})");
+                    self.set_toast(format!("✓ LaTeX 公式识别完成 ({provider})"));
                     self.ocr_error.clear();
                 }
                 WorkerEvt::UpdateChecked(Ok(res)) => {
@@ -381,7 +408,7 @@ impl UiState {
                     self.model_download_msg = format!("下载失败: {err}");
                 }
                 WorkerEvt::Toast(msg) => {
-                    self.toast_msg = msg;
+                    self.set_toast(msg);
                 }
             }
         }
@@ -437,6 +464,11 @@ fn spawn_ui_worker(cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvt>, ctx: 
                             let _ = evt_tx.send(WorkerEvt::Status(st, false));
                         }
                     },
+                    WorkerCmd::RefreshConfig => {
+                        if let Ok(cfg) = client.get_config() {
+                            let _ = evt_tx.send(WorkerEvt::Config(cfg));
+                        }
+                    }
                     WorkerCmd::ListDevices(refresh) => match client.list_devices(refresh) {
                         Ok(devs) => {
                             let _ = evt_tx.send(WorkerEvt::Devices(devs));
@@ -521,6 +553,13 @@ fn spawn_ui_worker(cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvt>, ctx: 
                     WorkerCmd::TriggerCapture(act) => {
                         if let Err(e) = client.trigger_capture(&act) {
                             let _ = evt_tx.send(WorkerEvt::Toast(format!("触发截图失败: {e}")));
+                        }
+                    }
+                    WorkerCmd::TestAction(action_id) => {
+                        if let Err(e) = client.test_action(&action_id) {
+                            let _ = evt_tx.send(WorkerEvt::Toast(format!("测试执行失败: {e}")));
+                        } else {
+                            let _ = evt_tx.send(WorkerEvt::Toast(format!("已测试执行: {action_id}")));
                         }
                     }
                     WorkerCmd::RunOcr(path) => match client.run_ocr(&path) {
@@ -940,15 +979,7 @@ impl eframe::App for SuiteUiApp {
                     UiTab::Support => tab_support::show(ui, &mut self.state),
                 });
 
-                if !self.state.toast_msg.is_empty() {
-                    ui.add_space(8.0);
-                    theme::pill_badge(
-                        ui,
-                        &self.state.toast_msg,
-                        theme::ACCENT_CYAN,
-                        theme::ACCENT_SOFT,
-                    );
-                }
+                theme::show_snackbar(ui.ctx(), &self.state.toast_msg);
             });
     }
 
@@ -958,7 +989,7 @@ impl eframe::App for SuiteUiApp {
     }
 }
 
-fn load_window_icon() -> Option<egui::IconData> {
+pub(crate) fn load_window_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(APP_PNG_BYTES).ok()?.into_rgba8();
     let (width, height) = img.dimensions();
     Some(egui::IconData {

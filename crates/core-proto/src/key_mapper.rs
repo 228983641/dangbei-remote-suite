@@ -260,6 +260,21 @@ pub fn default_button_codes() -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Hardware code aliases observed across Dangbei remote (HBG RC) firmware revisions.
+/// For example, some HBG RC units send HID Keyboard Escape (`kbd:0x29`) for the Back
+/// button instead of Consumer Control AC Back (`cc:0x0224`), or HID Application
+/// (`kbd:0x65`) / Menu (`kbd:0x76`) for the Menu button.
+pub const BUTTON_ALIAS_CODES: [(&str, &[&str]); 8] = [
+    ("back", &["cc:0x0224", "kbd:0x29"]),
+    ("menu", &["cc:0x0040", "kbd:0x65", "kbd:0x76"]),
+    ("home", &["cc:0x0223", "kbd:0x4a"]),
+    ("ok", &["kbd:0x28", "cc:0x0041"]),
+    ("up", &["kbd:0x52", "cc:0x0042"]),
+    ("down", &["kbd:0x51", "cc:0x0043"]),
+    ("left", &["kbd:0x50", "cc:0x0044"]),
+    ("right", &["kbd:0x4f", "cc:0x0045"]),
+];
+
 pub fn button_name(button_id: &str) -> &str {
     REMOTE_BUTTONS
         .iter()
@@ -316,6 +331,7 @@ pub struct KeyMapperEngine {
     pending_clicks: HashMap<String, PendingClick>,
     pending_longs: HashMap<String, PendingLong>,
     held_by_chan: HashMap<String, String>,
+    last_pressed_by_chan: HashMap<String, (String, u64)>,
     long_fired: HashSet<String>,
 }
 
@@ -353,6 +369,7 @@ impl KeyMapperEngine {
             pending_clicks: HashMap::new(),
             pending_longs: HashMap::new(),
             held_by_chan: HashMap::new(),
+            last_pressed_by_chan: HashMap::new(),
             long_fired: HashSet::new(),
         }
     }
@@ -394,7 +411,7 @@ impl KeyMapperEngine {
         if report8.len() < 3 {
             return Vec::new();
         }
-        let code = report8[2];
+        let code = report8[2..].iter().copied().find(|&b| b != 0).unwrap_or(0);
         if code == 0x00 {
             self.on_channel_release("kbd", now_ms)
         } else {
@@ -424,6 +441,29 @@ impl KeyMapperEngine {
         self.on_code(&code, now_ms)
     }
 
+    fn find_button_for_code(&self, code_str: &str) -> String {
+        if let Some((k, _)) = self
+            .button_codes
+            .iter()
+            .find(|(_, v)| v.eq_ignore_ascii_case(code_str))
+        {
+            return k.clone();
+        }
+        for &(btn_id, aliases) in &BUTTON_ALIAS_CODES {
+            if aliases.iter().any(|a| a.eq_ignore_ascii_case(code_str)) {
+                let current_code = self.button_codes.get(btn_id).map(String::as_str);
+                let still_default_family = match current_code {
+                    None => true,
+                    Some(cur) => aliases.iter().any(|a| a.eq_ignore_ascii_case(cur)),
+                };
+                if still_default_family {
+                    return btn_id.to_owned();
+                }
+            }
+        }
+        String::new()
+    }
+
     pub fn on_code(&mut self, code_str: &str, now_ms: u64) -> Vec<MapperOutput> {
         let mut outputs = Vec::new();
 
@@ -448,12 +488,7 @@ impl KeyMapperEngine {
             }
         }
 
-        let btn_id = self
-            .button_codes
-            .iter()
-            .find(|(_, v)| v.eq_ignore_ascii_case(code_str))
-            .map(|(k, _)| k.clone())
-            .unwrap_or_default();
+        let btn_id = self.find_button_for_code(code_str);
 
         let name = if btn_id.is_empty() {
             format!("按键 {code_str}")
@@ -484,6 +519,21 @@ impl KeyMapperEngine {
             .unwrap_or("none")
             .to_owned();
         let chan = code_str.split(':').next().unwrap_or("raw");
+
+        // Deduplicate rapid identical press reports on the same HID channel when no release
+        // occurred in between (e.g. duplicate ETW HCI/L2CAP events or HID key-repeat frames),
+        // preventing false double-clicks or double-firing.
+        if matches!(chan, "kbd" | "cc") {
+            if let Some((prev_code, prev_ms)) = self.last_pressed_by_chan.get(chan) {
+                if prev_code.eq_ignore_ascii_case(code_str)
+                    && now_ms.saturating_sub(*prev_ms) < 80
+                {
+                    return outputs;
+                }
+            }
+            self.last_pressed_by_chan
+                .insert(chan.to_owned(), (code_str.to_owned(), now_ms));
+        }
 
         if !long_action.is_empty() && long_action != "none" && matches!(chan, "kbd" | "cc") {
             if let Some(prev_btn) = self.held_by_chan.insert(chan.to_owned(), btn_id.clone()) {
@@ -519,6 +569,7 @@ impl KeyMapperEngine {
 
     pub fn on_channel_release(&mut self, chan: &str, now_ms: u64) -> Vec<MapperOutput> {
         let mut outputs = Vec::new();
+        self.last_pressed_by_chan.remove(chan);
         let Some(btn_id) = self.held_by_chan.remove(chan) else {
             return outputs;
         };
@@ -738,5 +789,80 @@ mod tests {
         // Release at t=1700 and subsequent tick must not fire stale single click
         assert!(engine.on_key_report(&[0, 0, 0x00, 0, 0, 0, 0, 0], 1700).is_empty());
         assert!(engine.tick(2000).is_empty());
+    }
+
+    #[test]
+    fn hardware_code_aliases_match_back_kbd_0x29_and_respect_explicit_override() {
+        let mut engine = KeyMapperEngine::default();
+        engine
+            .button_actions
+            .insert("back".to_owned(), "screenshot_region".to_owned());
+        // Default button_codes["back"] is "cc:0x0224", but physical HBG RC sends kbd:0x29 (HID Esc)
+        let outs_kbd = engine.on_key_report(&[0, 0, 0x29, 0, 0, 0, 0, 0], 100);
+        assert!(outs_kbd.iter().any(|o| matches!(
+            o,
+            MapperOutput::KeyActivity { button_id, .. } if button_id == "back"
+        )));
+        assert!(outs_kbd.iter().any(|o| matches!(
+            o,
+            MapperOutput::ExecuteAction(act) if act == "screenshot_region"
+        )));
+
+        // Consumer Control AC Back (cc:0x0224) also still works
+        let outs_cc = engine.on_consumer_report(&[0x24, 0x02, 0, 0, 0, 0], 200);
+        assert!(outs_cc.iter().any(|o| matches!(
+            o,
+            MapperOutput::ExecuteAction(act) if act == "screenshot_region"
+        )));
+
+        // Menu alias kbd:0x65 works out of the box
+        let outs_menu = engine.on_key_report(&[0, 0, 0x65, 0, 0, 0, 0, 0], 300);
+        assert!(outs_menu.iter().any(|o| matches!(
+            o,
+            MapperOutput::ExecuteAction(act) if act == "paste"
+        )));
+
+        // Explicit user-learned override takes precedence over alias
+        engine
+            .button_codes
+            .insert("menu".to_owned(), "kbd:0x29".to_owned());
+        let outs_override = engine.on_key_report(&[0, 0, 0x29, 0, 0, 0, 0, 0], 400);
+        assert!(outs_override.iter().any(|o| matches!(
+            o,
+            MapperOutput::KeyActivity { button_id, .. } if button_id == "menu"
+        )));
+        assert!(outs_override.iter().any(|o| matches!(
+            o,
+            MapperOutput::ExecuteAction(act) if act == "paste"
+        )));
+    }
+
+    #[test]
+    fn duplicate_press_without_release_does_not_falsely_double_click() {
+        let mut engine = KeyMapperEngine::default();
+        // side_red has single=undo, double=qq_screenshot; disable long press
+        engine
+            .button_long_actions
+            .insert("side_red".to_owned(), "none".to_owned());
+
+        // Duplicate ETW press frames 5ms apart without release
+        let p1 = engine.on_key_report(&[0, 0, 0x40, 0, 0, 0, 0, 0], 100);
+        let p2 = engine.on_key_report(&[0, 0, 0x40, 0, 0, 0, 0, 0], 105);
+        assert!(!p1.iter().any(|o| matches!(o, MapperOutput::ExecuteAction(_))));
+        assert!(!p2.iter().any(|o| matches!(o, MapperOutput::ExecuteAction(_))));
+
+        // Release and wait for single-click window -> must fire single ("undo"), NOT double ("qq_screenshot")
+        engine.on_key_report(&[0, 0, 0x00, 0, 0, 0, 0, 0], 140);
+        let fired = engine.tick(410);
+        assert_eq!(fired, vec![MapperOutput::ExecuteAction("undo".to_owned())]);
+
+        // Genuine double click WITH intervening release still works
+        engine.on_key_report(&[0, 0, 0x40, 0, 0, 0, 0, 0], 1000);
+        engine.on_key_report(&[0, 0, 0x00, 0, 0, 0, 0, 0], 1020);
+        let dbl = engine.on_key_report(&[0, 0, 0x40, 0, 0, 0, 0, 0], 1050);
+        assert!(dbl.iter().any(|o| matches!(
+            o,
+            MapperOutput::ExecuteAction(act) if act == "qq_screenshot"
+        )));
     }
 }
