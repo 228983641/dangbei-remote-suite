@@ -110,6 +110,7 @@ const HK_GIF_STOP: i32 = 9102;
 
 struct GifBarState {
     started: Instant,
+    #[allow(dead_code)]
     fps: u32,
     state_flag: Arc<AtomicU8>,
     frame_count: Arc<AtomicU32>,

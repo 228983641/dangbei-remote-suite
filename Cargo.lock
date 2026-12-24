@@ -73,7 +73,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app-tray"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "audio-win",
@@ -150,7 +150,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio-win"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "core-proto",
  "windows 0.58.0",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "capture-win"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "gif",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "core-proto"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -781,7 +781,7 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "etw-helper"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "core-proto",
@@ -2294,7 +2294,7 @@ dependencies = [
 
 [[package]]
 name = "ocr-engine"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "core-proto",
  "image",
@@ -3182,7 +3182,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "translator"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "core-proto",
  "serde",
