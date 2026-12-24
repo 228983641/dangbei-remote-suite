@@ -333,10 +333,18 @@ impl Annotation {
     }
 }
 
+#[derive(Debug, Clone)]
+enum StackOp {
+    Push(Annotation),
+    Remove { idx: usize, item: Annotation },
+    Clear(Vec<Annotation>),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AnnotationStack {
     items: Vec<Annotation>,
-    redo_stack: Vec<Annotation>,
+    undo_ops: Vec<StackOp>,
+    redo_ops: Vec<StackOp>,
 }
 
 impl AnnotationStack {
@@ -345,25 +353,73 @@ impl AnnotationStack {
     }
 
     pub fn push(&mut self, ann: Annotation) {
-        self.items.push(ann);
-        self.redo_stack.clear();
+        self.items.push(ann.clone());
+        self.undo_ops.push(StackOp::Push(ann));
+        self.redo_ops.clear();
     }
 
     pub fn undo(&mut self) -> Option<Annotation> {
-        let item = self.items.pop()?;
-        self.redo_stack.push(item.clone());
-        Some(item)
+        let op = self.undo_ops.pop()?;
+        match op {
+            StackOp::Push(_) => {
+                let item = self.items.pop()?;
+                self.redo_ops.push(StackOp::Push(item.clone()));
+                Some(item)
+            }
+            StackOp::Remove { idx, item } => {
+                let pos = idx.min(self.items.len());
+                self.items.insert(pos, item.clone());
+                self.redo_ops.push(StackOp::Remove {
+                    idx: pos,
+                    item: item.clone(),
+                });
+                Some(item)
+            }
+            StackOp::Clear(prev_items) => {
+                let first = prev_items.last().cloned();
+                self.items = prev_items.clone();
+                self.redo_ops.push(StackOp::Clear(prev_items));
+                first
+            }
+        }
     }
 
     pub fn redo(&mut self) -> Option<Annotation> {
-        let item = self.redo_stack.pop()?;
-        self.items.push(item.clone());
-        Some(item)
+        let op = self.redo_ops.pop()?;
+        match op {
+            StackOp::Push(item) => {
+                self.items.push(item.clone());
+                self.undo_ops.push(StackOp::Push(item.clone()));
+                Some(item)
+            }
+            StackOp::Remove { idx, item } => {
+                if idx < self.items.len() {
+                    let removed = self.items.remove(idx);
+                    self.undo_ops.push(StackOp::Remove {
+                        idx,
+                        item: removed.clone(),
+                    });
+                    Some(removed)
+                } else {
+                    Some(item)
+                }
+            }
+            StackOp::Clear(prev_items) => {
+                let first = prev_items.last().cloned();
+                self.items.clear();
+                self.undo_ops.push(StackOp::Clear(prev_items));
+                first
+            }
+        }
     }
 
+    /// Undoable clear-all (restores original image; Ctrl+Z brings all annotations back).
     pub fn clear(&mut self) {
-        self.items.clear();
-        self.redo_stack.clear();
+        if !self.items.is_empty() {
+            let prev = std::mem::take(&mut self.items);
+            self.undo_ops.push(StackOp::Clear(prev));
+            self.redo_ops.clear();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -375,11 +431,11 @@ impl AnnotationStack {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.items.is_empty()
+        !self.undo_ops.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
+        !self.redo_ops.is_empty()
     }
 
     pub fn items(&self) -> &[Annotation] {
@@ -392,8 +448,13 @@ impl AnnotationStack {
 
     /// Hit-test from top-most annotation down to bottom-most.
     pub fn hit_test(&self, px: i32, py: i32) -> Option<usize> {
+        self.hit_test_with_tolerance(px, py, 6)
+    }
+
+    /// Hit-test with custom tolerance (e.g. Eraser brush radius).
+    pub fn hit_test_with_tolerance(&self, px: i32, py: i32, tolerance: i32) -> Option<usize> {
         for (idx, ann) in self.items.iter().enumerate().rev() {
-            if ann.hit_test(px, py, 6) {
+            if ann.hit_test(px, py, tolerance) {
                 return Some(idx);
             }
         }
@@ -418,10 +479,90 @@ impl AnnotationStack {
         }
     }
 
+    /// Update color/stroke of an existing selected annotation in place.
+    pub fn update_item_style(
+        &mut self,
+        idx: usize,
+        new_color: Option<[u8; 4]>,
+        new_stroke: Option<u32>,
+    ) -> bool {
+        let Some(ann) = self.items.get_mut(idx) else {
+            return false;
+        };
+        match ann {
+            Annotation::Rect {
+                stroke_width,
+                color,
+                ..
+            }
+            | Annotation::RoundedRect {
+                stroke_width,
+                color,
+                ..
+            }
+            | Annotation::Ellipse {
+                stroke_width,
+                color,
+                ..
+            }
+            | Annotation::Arrow {
+                stroke_width,
+                color,
+                ..
+            }
+            | Annotation::CurvedArrow {
+                stroke_width,
+                color,
+                ..
+            }
+            | Annotation::Freehand {
+                stroke_width,
+                color,
+                ..
+            } => {
+                if let Some(c) = new_color {
+                    *color = c;
+                }
+                if let Some(s) = new_stroke {
+                    *stroke_width = s;
+                }
+            }
+            Annotation::Highlight { color, .. } => {
+                if let Some(mut c) = new_color {
+                    c[3] = color[3];
+                    *color = c;
+                }
+            }
+            Annotation::SolidRedact { color, .. }
+            | Annotation::Text { color, .. }
+            | Annotation::StepBadge { color, .. } => {
+                if let Some(c) = new_color {
+                    *color = c;
+                }
+            }
+            Annotation::Mosaic { block_size, .. } => {
+                if let Some(s) = new_stroke {
+                    *block_size = (s * 3).clamp(8, 24);
+                }
+            }
+            Annotation::GaussianBlur { radius, .. } => {
+                if let Some(s) = new_stroke {
+                    *radius = (s * 2).clamp(4, 16);
+                }
+            }
+            Annotation::Spotlight { .. } => {}
+        }
+        true
+    }
+
     pub fn remove_item(&mut self, idx: usize) -> Option<Annotation> {
         if idx < self.items.len() {
             let removed = self.items.remove(idx);
-            self.redo_stack.push(removed.clone());
+            self.undo_ops.push(StackOp::Remove {
+                idx,
+                item: removed.clone(),
+            });
+            self.redo_ops.clear();
             Some(removed)
         } else {
             None
@@ -728,7 +869,9 @@ pub fn rasterize_annotation(img: &mut CapturedImage, ann: &Annotation) {
             color,
             text,
         } => {
-            draw_bitmap_text(img, *x, *y, *font_size, *color, text);
+            if !draw_gdi_text_rgba(img, *x, *y, *font_size, *color, text) {
+                draw_bitmap_text(img, *x, *y, *font_size, *color, text);
+            }
         }
         Annotation::StepBadge {
             cx,
@@ -1131,6 +1274,152 @@ fn blend_pixel(img: &mut CapturedImage, x: i32, y: i32, src: [u8; 4]) {
     img.rgba[idx + 1] = ((src[1] as u32 * a + img.rgba[idx + 1] as u32 * inv) / 255) as u8;
     img.rgba[idx + 2] = ((src[2] as u32 * a + img.rgba[idx + 2] as u32 * inv) / 255) as u8;
     img.rgba[idx + 3] = 255;
+}
+
+/// Rasterize arbitrary Unicode / Chinese text onto `img` using Win32 GDI `Microsoft YaHei UI`.
+/// Draws white anti-aliased glyphs onto a tight black DIB and alpha-composites with `color`.
+pub fn draw_gdi_text_rgba(
+    img: &mut CapturedImage,
+    x: i32,
+    y: i32,
+    font_size: u32,
+    color: [u8; 4],
+    text: &str,
+) -> bool {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+        DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DeleteDC, DeleteObject, DrawTextW,
+        GdiFlush, HGDIOBJ, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    };
+    use windows::core::w;
+
+    if text.is_empty() || img.width == 0 || img.height == 0 {
+        return true;
+    }
+
+    let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        return false;
+    }
+
+    let px_h = -(font_size.clamp(12, 72) as i32);
+    let font = unsafe {
+        CreateFontW(
+            px_h,
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            4, // ANTIALIASED_QUALITY (clean alpha coverage on black mask)
+            0,
+            w!("Microsoft YaHei UI"),
+        )
+    };
+    let prev_font = if !font.is_invalid() {
+        unsafe { SelectObject(dc, HGDIOBJ(font.0)) }
+    } else {
+        HGDIOBJ::default()
+    };
+
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut calc_rc = RECT {
+        left: 0,
+        top: 0,
+        right: (img.width as i32).max(64),
+        bottom: 0,
+    };
+    unsafe {
+        DrawTextW(dc, &mut wide, &mut calc_rc, DT_CALCRECT | DT_LEFT | DT_NOPREFIX);
+    }
+
+    let bw = (calc_rc.right - calc_rc.left + 8).clamp(4, 2048);
+    let bh = (calc_rc.bottom - calc_rc.top + 8).clamp(4, 2048);
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bw,
+            biHeight: -bh,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [Default::default(); 1],
+    };
+
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hbm = match unsafe { CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) } {
+        Ok(h) if !h.is_invalid() && !bits.is_null() => h,
+        _ => {
+            unsafe {
+                if !prev_font.is_invalid() {
+                    SelectObject(dc, prev_font);
+                }
+                if !font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+                let _ = DeleteDC(dc);
+            }
+            return false;
+        }
+    };
+
+    let prev_bmp = unsafe { SelectObject(dc, HGDIOBJ(hbm.0)) };
+    let byte_len = (bw as usize) * (bh as usize) * 4;
+    unsafe {
+        std::ptr::write_bytes(bits as *mut u8, 0, byte_len);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0x00FFFFFF));
+        let mut draw_rc = RECT {
+            left: 2,
+            top: 2,
+            right: bw - 2,
+            bottom: bh - 2,
+        };
+        DrawTextW(dc, &mut wide, &mut draw_rc, DT_LEFT | DT_NOPREFIX);
+        let _ = GdiFlush();
+
+        let mask = std::slice::from_raw_parts(bits as *const u8, byte_len);
+        let base_a = color[3] as u32;
+        for row in 0..(bh as usize) {
+            for col in 0..(bw as usize) {
+                let off = (row * (bw as usize) + col) * 4;
+                let cov = mask[off].max(mask[off + 1]).max(mask[off + 2]) as u32;
+                if cov > 0 {
+                    let a = ((cov * base_a) / 255) as u8;
+                    blend_pixel(
+                        img,
+                        x + col as i32 - 2,
+                        y + row as i32 - 2,
+                        [color[0], color[1], color[2], a],
+                    );
+                }
+            }
+        }
+
+        SelectObject(dc, prev_bmp);
+        if !prev_font.is_invalid() {
+            SelectObject(dc, prev_font);
+        }
+        if !font.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
+        let _ = DeleteDC(dc);
+    }
+    true
 }
 
 pub fn draw_bitmap_text(

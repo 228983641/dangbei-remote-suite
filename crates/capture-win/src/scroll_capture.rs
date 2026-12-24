@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, SendInput, VK_ESCAPE,
+    MOUSEINPUT, SendInput, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
@@ -127,18 +127,64 @@ pub fn stitch_vertical_frames(frames: &[CapturedImage]) -> Result<CapturedImage>
         if frames_nearly_identical(prev, cur) {
             continue;
         }
-        let min_ov = (cur.height / 12).max(12);
-        let max_ov = cur.height.saturating_sub(4).max(min_ov);
-        let overlap = find_vertical_overlap(prev, cur, min_ov, max_ov)
-            .map(|(h, _)| h)
-            .unwrap_or(0);
 
-        let append_rows = cur.height.saturating_sub(overlap);
+        // Detect & skip a webpage Sticky Header (identical top rows between consecutive frames)
+        let max_sticky = (cur.height / 4).min(prev.height / 4);
+        let mut sticky_h = 0u32;
+        while sticky_h < max_sticky {
+            let p_off = (sticky_h as usize) * row_bytes;
+            let c_off = (sticky_h as usize) * row_bytes;
+            let mut diff_sum = 0u64;
+            let step = (w as usize / 24).max(1);
+            let mut samples = 0u64;
+            let mut x = 0usize;
+            while x < w as usize {
+                let po = p_off + x * 4;
+                let co = c_off + x * 4;
+                diff_sum += (prev.rgba[po] as i32 - cur.rgba[co] as i32).unsigned_abs() as u64
+                    + (prev.rgba[po + 1] as i32 - cur.rgba[co + 1] as i32).unsigned_abs() as u64
+                    + (prev.rgba[po + 2] as i32 - cur.rgba[co + 2] as i32).unsigned_abs() as u64;
+                samples += 3;
+                x += step;
+            }
+            if samples > 0 && diff_sum / samples <= 2 {
+                sticky_h += 1;
+            } else {
+                break;
+            }
+        }
+
+        let effective_cur = if sticky_h >= 12 && sticky_h + 16 < cur.height {
+            let start = (sticky_h as usize) * row_bytes;
+            CapturedImage::new(
+                cur.width,
+                cur.height - sticky_h,
+                cur.origin_x,
+                cur.origin_y + sticky_h as i32,
+                cur.rgba[start..].to_vec(),
+            )
+            .ok()
+        } else {
+            None
+        };
+        let cur_ref = effective_cur.as_ref().unwrap_or(cur);
+
+        let min_ov = (cur_ref.height / 12).max(12);
+        let max_ov = cur_ref.height.saturating_sub(4).max(min_ov);
+        let overlap = match find_vertical_overlap(prev, cur_ref, min_ov, max_ov) {
+            Some((h, _)) => h,
+            None => {
+                // Avoid blind duplication if overlap failed on a bad/too-fast scroll step
+                continue;
+            }
+        };
+
+        let append_rows = cur_ref.height.saturating_sub(overlap);
         if append_rows == 0 {
             continue;
         }
         let start_byte = (overlap as usize) * row_bytes;
-        stitched_rgba.extend_from_slice(&cur.rgba[start_byte..]);
+        stitched_rgba.extend_from_slice(&cur_ref.rgba[start_byte..]);
         stitched_h = stitched_h.saturating_add(append_rows);
         prev = cur;
     }
@@ -193,8 +239,9 @@ pub fn run_scroll_capture(
     let mut stagnant = 0u32;
 
     for _ in 0..steps {
-        let esc_down = (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0;
-        if esc_down {
+        let stop_down = (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0
+            || (unsafe { GetAsyncKeyState(VK_RETURN.0 as i32) } as u16 & 0x8000) != 0;
+        if stop_down {
             break;
         }
         send_scroll_wheel(-360);

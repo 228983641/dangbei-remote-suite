@@ -6,14 +6,17 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateSolidBrush, DIB_RGB_COLORS,
-    DeleteObject, EndPaint, FillRect, HALFTONE, HBRUSH, InvalidateRect, PAINTSTRUCT,
-    SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateFontW, CreatePen, CreateSolidBrush,
+    DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint,
+    FillRect, HALFTONE, HBRUSH, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_NULL, PS_SOLID, RoundRect,
+    SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT,
-    VK_SHIFT, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -24,8 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
     TranslateMessage, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -34,6 +38,7 @@ use crate::{CapturedImage, clipboard, ensure_per_monitor_dpi_aware};
 
 static REGISTER_PIN_CLASS: Once = Once::new();
 const PIN_CLASS_NAME: PCWSTR = w!("DangbeiCapturePinWindow");
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 const CMD_COPY: usize = 1001;
 const CMD_SAVE: usize = 1002;
@@ -45,11 +50,21 @@ const CMD_OPACITY_60: usize = 1012;
 const CMD_OPACITY_40: usize = 1013;
 const CMD_OPACITY_20: usize = 1014;
 const CMD_ANN_TOGGLE: usize = 1020;
-const CMD_ANN_ARROW: usize = 1021;
-const CMD_ANN_RECT: usize = 1022;
-const CMD_ANN_MOSAIC: usize = 1023;
-const CMD_ANN_BLUR: usize = 1024;
-const CMD_ANN_UNDO: usize = 1025;
+const CMD_ANN_FREEHAND: usize = 1021;
+const CMD_ANN_ARROW: usize = 1022;
+const CMD_ANN_RECT: usize = 1023;
+const CMD_ANN_MOSAIC: usize = 1024;
+const CMD_ANN_BLUR: usize = 1025;
+const CMD_ANN_ERASER: usize = 1026;
+const CMD_ANN_UNDO: usize = 1027;
+const CMD_ANN_REDO: usize = 1028;
+const CMD_ANN_CLEAR: usize = 1029;
+const CMD_ROTATE_CW: usize = 1030;
+const CMD_ROTATE_CCW: usize = 1031;
+const CMD_FLIP_H: usize = 1032;
+const CMD_FLIP_V: usize = 1033;
+const CMD_RESET_VIEW: usize = 1034;
+const CMD_COLLAPSE: usize = 1035;
 const CMD_CLOSE: usize = 1099;
 
 /// Optional host callbacks invoked from a Pin window's right-click context menu.
@@ -62,10 +77,24 @@ pub struct PinCallbacks {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinAnnotateTool {
+    Freehand,
     Arrow,
     Rect,
     Mosaic,
     Blur,
+    Eraser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinBarBtn {
+    ToggleAnnotate,
+    Copy,
+    ResetView,
+    Close,
+    Tool(PinAnnotateTool),
+    Undo,
+    Redo,
+    ClearAll,
 }
 
 /// Map number keys `'1'..='9'` (or numpad `1..=9`) to 10%..90% opacity and `'0'` / numpad `0` to 100% opacity (C2).
@@ -145,16 +174,30 @@ struct PinWindowState {
     bgra: Vec<u8>,
     zoom: f32,
     opacity: u8,
+    dpi_scale: f32,
+    hovered: bool,
+    tracking_leave: bool,
+    collapsed: bool,
     dragging: bool,
     drag_start_cursor: POINT,
     drag_start_win: POINT,
     annotate_mode: bool,
     annotate_tool: PinAnnotateTool,
     annotating_drag: Option<(i32, i32)>,
+    freehand_pts: Vec<(i32, i32)>,
     preview_ann: Option<Annotation>,
     annotations: AnnotationStack,
     callbacks: PinCallbacks,
     open_flag: Arc<AtomicBool>,
+}
+
+fn pin_system_dpi_scale() -> f32 {
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi >= 96 {
+        (dpi as f32 / 96.0).clamp(1.0, 3.0)
+    } else {
+        1.0
+    }
 }
 
 impl PinWindowState {
@@ -166,12 +209,17 @@ impl PinWindowState {
             bgra,
             zoom: 1.0,
             opacity: 255,
+            dpi_scale: pin_system_dpi_scale(),
+            hovered: false,
+            tracking_leave: false,
+            collapsed: false,
             dragging: false,
             drag_start_cursor: POINT::default(),
             drag_start_win: POINT::default(),
             annotate_mode: false,
             annotate_tool: PinAnnotateTool::Arrow,
             annotating_drag: None,
+            freehand_pts: Vec::new(),
             preview_ann: None,
             annotations: AnnotationStack::new(),
             callbacks,
@@ -179,10 +227,8 @@ impl PinWindowState {
         }
     }
 
-    fn scaled_size(&self) -> (i32, i32) {
-        let w = ((self.base_image.width as f32) * self.zoom).round().max(32.0) as i32;
-        let h = ((self.base_image.height as f32) * self.zoom).round().max(32.0) as i32;
-        (w, h)
+    fn sc(&self, logical_px: i32) -> i32 {
+        ((logical_px as f32) * self.dpi_scale).round().max(1.0) as i32
     }
 
     fn client_to_image(&self, cx: i32, cy: i32) -> (i32, i32) {
@@ -190,8 +236,8 @@ impl PinWindowState {
         let ix = ((cx as f32) / z).round() as i32;
         let iy = ((cy as f32) / z).round() as i32;
         (
-            ix.clamp(0, self.base_image.width as i32 - 1),
-            iy.clamp(0, self.base_image.height as i32 - 1),
+            ix.clamp(0, (self.base_image.width as i32 - 1).max(0)),
+            iy.clamp(0, (self.base_image.height as i32 - 1).max(0)),
         )
     }
 
@@ -208,42 +254,253 @@ impl PinWindowState {
         self.rendered_image = img;
     }
 
-    fn build_pin_annotation(&self, x1: i32, y1: i32, x2: i32, y2: i32) -> Annotation {
+    fn reset_view(&mut self, hwnd: HWND) {
+        self.zoom = 1.0;
+        self.collapsed = false;
+        unsafe {
+            apply_opacity(hwnd, self, 255);
+        }
+        let (nw, nh) = self.scaled_size();
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                nw,
+                nh,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE,
+            );
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+
+    fn scaled_size(&self) -> (i32, i32) {
+        if self.collapsed {
+            let s = self.sc(52);
+            return (s, s);
+        }
+        let w = ((self.base_image.width as f32) * self.zoom).round().max(32.0) as i32;
+        let h = ((self.base_image.height as f32) * self.zoom).round().max(32.0) as i32;
+        (w, h)
+    }
+
+    fn overlay_buttons(&self, cw: i32, ch: i32) -> Vec<(PinBarBtn, &'static str, RECT)> {
+        let mut btns = Vec::new();
+        if self.collapsed {
+            return btns;
+        }
+        let bh = self.sc(26);
+        let pad = self.sc(6);
+        let gap = self.sc(4);
+
+        // Top-right hover bar: [标注] [复制] [×]
+        if self.hovered || self.annotate_mode {
+            let close_w = self.sc(28);
+            let copy_w = self.sc(42);
+            let ann_w = self.sc(42);
+            let mut rx = cw - pad;
+            let top = pad;
+            let bot = (top + bh).min(ch - pad);
+            if bot > top + 8 {
+                let close_l = (rx - close_w).max(pad);
+                btns.push((
+                    PinBarBtn::Close,
+                    "×",
+                    RECT {
+                        left: close_l,
+                        top,
+                        right: rx,
+                        bottom: bot,
+                    },
+                ));
+                rx = close_l - gap;
+                if rx - copy_w >= pad {
+                    btns.push((
+                        PinBarBtn::Copy,
+                        "复制",
+                        RECT {
+                            left: rx - copy_w,
+                            top,
+                            right: rx,
+                            bottom: bot,
+                        },
+                    ));
+                    rx -= copy_w + gap;
+                }
+                if rx - ann_w >= pad {
+                    btns.push((
+                        PinBarBtn::ToggleAnnotate,
+                        if self.annotate_mode { "退出" } else { "标注" },
+                        RECT {
+                            left: rx - ann_w,
+                            top,
+                            right: rx,
+                            bottom: bot,
+                        },
+                    ));
+                    rx -= ann_w + gap;
+                }
+                if (self.zoom - 1.0).abs() > 0.02 || self.opacity < 250 {
+                    let rst_w = self.sc(42);
+                    if rx - rst_w >= pad {
+                        btns.push((
+                            PinBarBtn::ResetView,
+                            "100%",
+                            RECT {
+                                left: rx - rst_w,
+                                top,
+                                right: rx,
+                                bottom: bot,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Bottom annotation mini-bar when annotate_mode is active
+        if self.annotate_mode && ch >= bh * 3 {
+            let specs: &[(PinBarBtn, &str, i32)] = &[
+                (PinBarBtn::Tool(PinAnnotateTool::Freehand), "画笔", self.sc(40)),
+                (PinBarBtn::Tool(PinAnnotateTool::Arrow), "箭头", self.sc(40)),
+                (PinBarBtn::Tool(PinAnnotateTool::Rect), "矩形", self.sc(40)),
+                (PinBarBtn::Tool(PinAnnotateTool::Mosaic), "马赛克", self.sc(50)),
+                (PinBarBtn::Tool(PinAnnotateTool::Blur), "模糊", self.sc(40)),
+                (PinBarBtn::Tool(PinAnnotateTool::Eraser), "橡皮", self.sc(40)),
+                (PinBarBtn::Undo, "撤销", self.sc(40)),
+                (PinBarBtn::Redo, "重做", self.sc(40)),
+                (PinBarBtn::ClearAll, "清空", self.sc(40)),
+            ];
+            let total_w: i32 = specs.iter().map(|s| s.2 + gap).sum::<i32>().saturating_sub(gap);
+            let mut cx = ((cw - total_w) / 2).max(pad);
+            let bot = ch - pad;
+            let top = (bot - bh).max(pad);
+            for &(id, lbl, bw) in specs {
+                if cx + bw > cw - pad {
+                    break;
+                }
+                btns.push((
+                    id,
+                    lbl,
+                    RECT {
+                        left: cx,
+                        top,
+                        right: cx + bw,
+                        bottom: bot,
+                    },
+                ));
+                cx += bw + gap;
+            }
+        }
+        btns
+    }
+
+    fn rotate_cw(&mut self) {
+        let w = self.base_image.width as usize;
+        let h = self.base_image.height as usize;
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let src = (y * w + x) * 4;
+                let nx = h - 1 - y;
+                let ny = x;
+                let dst = (ny * h + nx) * 4;
+                out[dst..dst + 4].copy_from_slice(&self.base_image.rgba[src..src + 4]);
+            }
+        }
+        if let Ok(img) = CapturedImage::new(
+            self.base_image.height,
+            self.base_image.width,
+            self.base_image.origin_x,
+            self.base_image.origin_y,
+            out,
+        ) {
+            self.base_image = img;
+            self.annotations.clear();
+            self.rebuild_rendered();
+        }
+    }
+
+    fn rotate_ccw(&mut self) {
+        for _ in 0..3 {
+            self.rotate_cw();
+        }
+    }
+
+    fn flip_horizontal(&mut self) {
+        let w = self.base_image.width as usize;
+        let h = self.base_image.height as usize;
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let src = (y * w + x) * 4;
+                let dst = (y * w + (w - 1 - x)) * 4;
+                out[dst..dst + 4].copy_from_slice(&self.base_image.rgba[src..src + 4]);
+            }
+        }
+        self.base_image.rgba = out;
+        self.annotations.clear();
+        self.rebuild_rendered();
+    }
+
+    fn flip_vertical(&mut self) {
+        let w = self.base_image.width as usize;
+        let h = self.base_image.height as usize;
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let src_row = y * w * 4;
+            let dst_row = (h - 1 - y) * w * 4;
+            out[dst_row..dst_row + w * 4]
+                .copy_from_slice(&self.base_image.rgba[src_row..src_row + w * 4]);
+        }
+        self.base_image.rgba = out;
+        self.annotations.clear();
+        self.rebuild_rendered();
+    }
+
+    fn build_pin_annotation(&self, x1: i32, y1: i32, x2: i32, y2: i32) -> Option<Annotation> {
         let min_x = x1.min(x2);
         let min_y = y1.min(y2);
         let w = (x2 - x1).abs();
         let h = (y2 - y1).abs();
         match self.annotate_tool {
-            PinAnnotateTool::Arrow => Annotation::Arrow {
+            PinAnnotateTool::Eraser => None,
+            PinAnnotateTool::Freehand => Some(Annotation::Freehand {
+                points: self.freehand_pts.clone(),
+                stroke_width: 3,
+                color: [239, 68, 68, 255],
+            }),
+            PinAnnotateTool::Arrow => Some(Annotation::Arrow {
                 x1,
                 y1,
                 x2,
                 y2,
                 stroke_width: 3,
                 color: [239, 68, 68, 255],
-            },
-            PinAnnotateTool::Rect => Annotation::Rect {
+            }),
+            PinAnnotateTool::Rect => Some(Annotation::Rect {
                 x: min_x,
                 y: min_y,
                 w,
                 h,
                 stroke_width: 3,
                 color: [239, 68, 68, 255],
-            },
-            PinAnnotateTool::Mosaic => Annotation::Mosaic {
+            }),
+            PinAnnotateTool::Mosaic => Some(Annotation::Mosaic {
                 x: min_x,
                 y: min_y,
                 w,
                 h,
                 block_size: 10,
-            },
-            PinAnnotateTool::Blur => Annotation::GaussianBlur {
+            }),
+            PinAnnotateTool::Blur => Some(Annotation::GaussianBlur {
                 x: min_x,
                 y: min_y,
                 w,
                 h,
                 radius: 6,
-            },
+            }),
         }
     }
 
@@ -506,18 +763,43 @@ unsafe fn show_pin_context_menu(hwnd: HWND, state: &mut PinWindowState) {
             } else {
                 MF_STRING
             };
-            let _ = AppendMenuW(sub, tog_flags, CMD_ANN_TOGGLE, w!("开启/关闭原地标注 (A)"));
+            let _ = AppendMenuW(sub, tog_flags, CMD_ANN_TOGGLE, w!("开启/关闭原地标注 (Space / A)"));
             let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(sub, MF_STRING, CMD_ANN_FREEHAND, w!("画笔"));
             let _ = AppendMenuW(sub, MF_STRING, CMD_ANN_ARROW, w!("箭头"));
             let _ = AppendMenuW(sub, MF_STRING, CMD_ANN_RECT, w!("矩形框"));
             let _ = AppendMenuW(sub, MF_STRING, CMD_ANN_MOSAIC, w!("马赛克"));
             let _ = AppendMenuW(sub, MF_STRING, CMD_ANN_BLUR, w!("高斯模糊"));
+            let _ = AppendMenuW(sub, MF_STRING, CMD_ANN_ERASER, w!("橡皮擦 (擦除标注)"));
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(sub, MF_STRING, CMD_ANN_UNDO, w!("撤销 (Ctrl+Z)"));
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("原地标注"));
+            let _ = AppendMenuW(sub, MF_STRING, CMD_ANN_REDO, w!("重做 (Ctrl+Y)"));
+            let _ = AppendMenuW(sub, MF_STRING, CMD_ANN_CLEAR, w!("清除全部标注"));
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("原地标注与擦除"));
+        }
+
+        if let Ok(tf_sub) = CreatePopupMenu() {
+            let _ = AppendMenuW(tf_sub, MF_STRING, CMD_ROTATE_CW, w!("顺时针旋转 90° (R)"));
+            let _ = AppendMenuW(tf_sub, MF_STRING, CMD_ROTATE_CCW, w!("逆时针旋转 90° (Shift+R)"));
+            let _ = AppendMenuW(tf_sub, MF_STRING, CMD_FLIP_H, w!("水平翻转 (H)"));
+            let _ = AppendMenuW(tf_sub, MF_STRING, CMD_FLIP_V, w!("垂直翻转 (V)"));
+            let _ = AppendMenuW(tf_sub, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(tf_sub, MF_STRING, CMD_RESET_VIEW, w!("还原 100% 大小与不透明 (中键)"));
+            let _ = AppendMenuW(
+                tf_sub,
+                MF_STRING,
+                CMD_COLLAPSE,
+                if state.collapsed {
+                    w!("展开原图 (Shift+双击)")
+                } else {
+                    w!("折叠为缩略图 (Shift+双击)")
+                },
+            );
+            let _ = AppendMenuW(menu, MF_POPUP, tf_sub.0 as usize, w!("缩放 / 旋转 / 折叠"));
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE, w!("关闭贴图 (Esc)"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE, w!("关闭贴图 (Esc / 双击 / 点右上角×)"));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -559,6 +841,11 @@ unsafe fn show_pin_context_menu(hwnd: HWND, state: &mut PinWindowState) {
                 state.annotate_mode = !state.annotate_mode;
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            CMD_ANN_FREEHAND => {
+                state.annotate_mode = true;
+                state.annotate_tool = PinAnnotateTool::Freehand;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             CMD_ANN_ARROW => {
                 state.annotate_mode = true;
                 state.annotate_tool = PinAnnotateTool::Arrow;
@@ -579,9 +866,53 @@ unsafe fn show_pin_context_menu(hwnd: HWND, state: &mut PinWindowState) {
                 state.annotate_tool = PinAnnotateTool::Blur;
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            CMD_ANN_ERASER => {
+                state.annotate_mode = true;
+                state.annotate_tool = PinAnnotateTool::Eraser;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             CMD_ANN_UNDO => {
                 state.annotations.undo();
                 state.rebuild_rendered();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            CMD_ANN_REDO => {
+                state.annotations.redo();
+                state.rebuild_rendered();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            CMD_ANN_CLEAR => {
+                state.annotations.clear();
+                state.rebuild_rendered();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            CMD_ROTATE_CW => {
+                state.rotate_cw();
+                let (nw, nh) = state.scaled_size();
+                let _ = SetWindowPos(hwnd, None, 0, 0, nw, nh, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            CMD_ROTATE_CCW => {
+                state.rotate_ccw();
+                let (nw, nh) = state.scaled_size();
+                let _ = SetWindowPos(hwnd, None, 0, 0, nw, nh, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            CMD_FLIP_H => {
+                state.flip_horizontal();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            CMD_FLIP_V => {
+                state.flip_vertical();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            CMD_RESET_VIEW => {
+                state.reset_view(hwnd);
+            }
+            CMD_COLLAPSE => {
+                state.collapsed = !state.collapsed;
+                let (nw, nh) = state.scaled_size();
+                let _ = SetWindowPos(hwnd, None, 0, 0, nw, nh, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
                 let _ = InvalidateRect(hwnd, None, false);
             }
             CMD_CLOSE => {
@@ -608,8 +939,16 @@ unsafe extern "system" fn pin_wnd_proc(
     match msg {
         WM_CREATE => {
             let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+            let ptr = cs.lpCreateParams as *mut PinWindowState;
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+            }
+            if !ptr.is_null() {
+                let st = unsafe { &mut *ptr };
+                let dpi = unsafe { GetDpiForWindow(hwnd) };
+                if dpi >= 96 {
+                    st.dpi_scale = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+                }
             }
             LRESULT(0)
         }
@@ -662,16 +1001,101 @@ unsafe extern "system" fn pin_wnd_proc(
                             windows::Win32::Graphics::Gdi::SRCCOPY,
                         );
 
-                        // Accent frame (red when annotate mode is active, blue otherwise)
+                        // Accent frame (red when annotate mode is active, M3 blue otherwise)
                         let border_col = if state.annotate_mode {
                             COLORREF(0x004444EF)
                         } else {
-                            COLORREF(0x00FF901E)
+                            COLORREF(0x00F6823B)
                         };
                         let border_brush = CreateSolidBrush(border_col);
                         if !border_brush.is_invalid() {
                             draw_frame_rect(hdc, &rc, border_brush);
                             let _ = DeleteObject(border_brush);
+                        }
+
+                        // Hover floating controls (top-right [标注][复制][×] + bottom mini-toolbar in annotate mode)
+                        let btns = state.overlay_buttons(cw, ch);
+                        if !btns.is_empty() {
+                            let font_h = -((13.0 * state.dpi_scale).round().clamp(12.0, 32.0) as i32);
+                            let font = CreateFontW(
+                                font_h,
+                                0,
+                                0,
+                                0,
+                                500,
+                                0,
+                                0,
+                                0,
+                                1,
+                                0,
+                                0,
+                                5,
+                                0,
+                                w!("Microsoft YaHei UI"),
+                            );
+                            let prev_font = if !font.is_invalid() {
+                                SelectObject(hdc, HGDIOBJ(font.0))
+                            } else {
+                                HGDIOBJ::default()
+                            };
+                            let no_pen = CreatePen(PS_NULL, 0, COLORREF(0));
+                            let border_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00524138));
+                            let rad = state.sc(7);
+                            SetBkMode(hdc, TRANSPARENT);
+                            SetTextColor(hdc, COLORREF(0x00FFFFFF));
+
+                            for (id, lbl, mut brc) in btns {
+                                let bg_col = match id {
+                                    PinBarBtn::Close => COLORREF(0x002626DC), // Crisp Red
+                                    PinBarBtn::Tool(t) if t == state.annotate_tool => {
+                                        COLORREF(0x00EB6325) // M3 Primary Blue
+                                    }
+                                    PinBarBtn::ToggleAnnotate if state.annotate_mode => {
+                                        COLORREF(0x00EB6325)
+                                    }
+                                    PinBarBtn::ClearAll => COLORREF(0x0033285C),
+                                    _ => COLORREF(0x002B221E), // Dark Slate #1E222B
+                                };
+                                let br = CreateSolidBrush(bg_col);
+                                let pp = SelectObject(
+                                    hdc,
+                                    HGDIOBJ(if id == PinBarBtn::Close {
+                                        no_pen.0
+                                    } else {
+                                        border_pen.0
+                                    }),
+                                );
+                                let pb = SelectObject(hdc, HGDIOBJ(br.0));
+                                let _ = RoundRect(
+                                    hdc,
+                                    brc.left,
+                                    brc.top,
+                                    brc.right,
+                                    brc.bottom,
+                                    rad,
+                                    rad,
+                                );
+                                SelectObject(hdc, pb);
+                                SelectObject(hdc, pp);
+                                let _ = DeleteObject(HGDIOBJ(br.0));
+
+                                let mut wide: Vec<u16> = lbl.encode_utf16().collect();
+                                DrawTextW(
+                                    hdc,
+                                    &mut wide,
+                                    &mut brc,
+                                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                                );
+                            }
+
+                            let _ = DeleteObject(HGDIOBJ(no_pen.0));
+                            let _ = DeleteObject(HGDIOBJ(border_pen.0));
+                            if !prev_font.is_invalid() {
+                                SelectObject(hdc, prev_font);
+                            }
+                            if !font.is_invalid() {
+                                let _ = DeleteObject(HGDIOBJ(font.0));
+                            }
                         }
                     }
                 }
@@ -683,10 +1107,80 @@ unsafe extern "system" fn pin_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             if let Some(state) = unsafe { get_pin_state(hwnd) } {
-                if state.annotate_mode {
-                    let cx = (lparam.0 & 0xFFFF) as i16 as i32;
-                    let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                unsafe {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                }
+                // Check floating hover/annotation buttons first
+                for (id, _, brc) in state.overlay_buttons(rc.right - rc.left, rc.bottom - rc.top) {
+                    if cx >= brc.left && cx < brc.right && cy >= brc.top && cy < brc.bottom {
+                        match id {
+                            PinBarBtn::Close => unsafe {
+                                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                            },
+                            PinBarBtn::Copy => {
+                                let _ = clipboard::copy_image_rgba(&state.rendered_image);
+                            }
+                            PinBarBtn::ResetView => {
+                                state.reset_view(hwnd);
+                            }
+                            PinBarBtn::ToggleAnnotate => {
+                                state.annotate_mode = !state.annotate_mode;
+                                unsafe {
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                            PinBarBtn::Tool(t) => {
+                                state.annotate_tool = t;
+                                unsafe {
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                            PinBarBtn::Undo => {
+                                state.annotations.undo();
+                                state.rebuild_rendered();
+                                unsafe {
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                            PinBarBtn::Redo => {
+                                state.annotations.redo();
+                                state.rebuild_rendered();
+                                unsafe {
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                            PinBarBtn::ClearAll => {
+                                state.annotations.clear();
+                                state.rebuild_rendered();
+                                unsafe {
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                }
+
+                if state.annotate_mode && !state.collapsed {
                     let (ix, iy) = state.client_to_image(cx, cy);
+                    if state.annotate_tool == PinAnnotateTool::Eraser {
+                        if let Some(idx) = state.annotations.hit_test_with_tolerance(ix, iy, 12) {
+                            state.annotations.remove_item(idx);
+                            state.rebuild_rendered();
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                    } else if state.annotate_tool == PinAnnotateTool::Freehand {
+                        state.freehand_pts.clear();
+                        state.freehand_pts.push((ix, iy));
+                    }
                     state.annotating_drag = Some((ix, iy));
                     unsafe {
                         SetCapture(hwnd);
@@ -712,16 +1206,70 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MBUTTONDOWN => {
+            if let Some(state) = unsafe { get_pin_state(hwnd) } {
+                state.reset_view(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            if let Some(state) = unsafe { get_pin_state(hwnd) } {
+                state.hovered = false;
+                state.tracking_leave = false;
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             if let Some(state) = unsafe { get_pin_state(hwnd) } {
+                if !state.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    state.tracking_leave = true;
+                }
+                if !state.hovered {
+                    state.hovered = true;
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+
                 if let Some((sx, sy)) = state.annotating_drag {
                     let cx = (lparam.0 & 0xFFFF) as i16 as i32;
                     let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let (ix, iy) = state.client_to_image(cx, cy);
-                    state.preview_ann = Some(state.build_pin_annotation(sx, sy, ix, iy));
-                    state.rebuild_rendered();
-                    unsafe {
-                        let _ = InvalidateRect(hwnd, None, false);
+                    if state.annotate_tool == PinAnnotateTool::Eraser {
+                        if let Some(idx) = state.annotations.hit_test_with_tolerance(ix, iy, 12) {
+                            state.annotations.remove_item(idx);
+                            state.rebuild_rendered();
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                    } else {
+                        if state.annotate_tool == PinAnnotateTool::Freehand {
+                            let push_pt = match state.freehand_pts.last() {
+                                Some(&(lx, ly)) => (ix - lx).abs() + (iy - ly).abs() >= 2,
+                                None => true,
+                            };
+                            if push_pt {
+                                state.freehand_pts.push((ix, iy));
+                            }
+                        }
+                        state.preview_ann = state.build_pin_annotation(sx, sy, ix, iy);
+                        state.rebuild_rendered();
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 } else if state.dragging {
                     let mut pt = POINT::default();
@@ -754,10 +1302,13 @@ unsafe extern "system" fn pin_wnd_proc(
                     let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let (ix, iy) = state.client_to_image(cx, cy);
                     state.preview_ann = None;
-                    if (ix - sx).abs() > 2 || (iy - sy).abs() > 2 {
-                        let ann = state.build_pin_annotation(sx, sy, ix, iy);
+                    if state.annotate_tool != PinAnnotateTool::Eraser
+                        && ((ix - sx).abs() > 2 || (iy - sy).abs() > 2 || state.freehand_pts.len() >= 2)
+                        && let Some(ann) = state.build_pin_annotation(sx, sy, ix, iy)
+                    {
                         state.annotations.push(ann);
                     }
+                    state.freehand_pts.clear();
                     state.rebuild_rendered();
                     unsafe {
                         let _ = ReleaseCapture();
@@ -781,11 +1332,28 @@ unsafe extern "system" fn pin_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            if let Some(state) = unsafe { get_pin_state(hwnd) }
-                && !state.annotate_mode
-            {
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            if let Some(state) = unsafe { get_pin_state(hwnd) } {
+                let shift_down =
+                    (unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0;
+                if shift_down || state.collapsed {
+                    state.collapsed = !state.collapsed;
+                    let (nw, nh) = state.scaled_size();
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            nw,
+                            nh,
+                            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE,
+                        );
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                } else if !state.annotate_mode {
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
             LRESULT(0)
@@ -878,6 +1446,14 @@ unsafe extern "system" fn pin_wnd_proc(
                     state.trigger_save();
                     return LRESULT(0);
                 }
+                if ctrl_down && shift_down && vk == b'Z' as u16 {
+                    state.annotations.redo();
+                    state.rebuild_rendered();
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
                 if ctrl_down && vk == b'Z' as u16 {
                     state.annotations.undo();
                     state.rebuild_rendered();
@@ -886,8 +1462,59 @@ unsafe extern "system" fn pin_wnd_proc(
                     }
                     return LRESULT(0);
                 }
-                if !ctrl_down && vk == b'A' as u16 {
+                if ctrl_down && vk == b'Y' as u16 {
+                    state.annotations.redo();
+                    state.rebuild_rendered();
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
+                if !ctrl_down && (vk == b'A' as u16 || vk == VK_SPACE.0) {
                     state.annotate_mode = !state.annotate_mode;
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
+                if !ctrl_down && vk == b'E' as u16 {
+                    state.annotate_mode = true;
+                    state.annotate_tool = PinAnnotateTool::Eraser;
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
+                if !ctrl_down && vk == b'R' as u16 {
+                    if shift_down {
+                        state.rotate_ccw();
+                    } else {
+                        state.rotate_cw();
+                    }
+                    let (nw, nh) = state.scaled_size();
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            nw,
+                            nh,
+                            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE,
+                        );
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
+                if !ctrl_down && vk == b'H' as u16 {
+                    state.flip_horizontal();
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
+                if !ctrl_down && vk == b'V' as u16 {
+                    state.flip_vertical();
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -976,7 +1603,7 @@ mod tests {
         let mut st = PinWindowState::new(img, PinCallbacks::default(), Arc::new(AtomicBool::new(true)));
         st.annotate_mode = true;
         st.annotate_tool = PinAnnotateTool::Rect;
-        let ann = st.build_pin_annotation(4, 4, 30, 20);
+        let ann = st.build_pin_annotation(4, 4, 30, 20).expect("pin rect");
         st.annotations.push(ann);
         st.rebuild_rendered();
         assert_eq!(st.rendered_image.pixel_rgba(4, 4), Some([239, 68, 68, 255]));

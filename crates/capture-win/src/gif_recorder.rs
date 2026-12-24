@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Once};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -7,20 +7,25 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    DrawTextW, EndPaint, FillRect, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    DeleteObject, DrawTextW, EndPaint, FillRect, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
+    PS_NULL, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F9, VK_RETURN};
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey, VK_ESCAPE, VK_F8, VK_F9, VK_RETURN,
+    VK_SPACE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, KillTimer,
     LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SW_SHOWNOACTIVATE,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -51,16 +56,32 @@ pub fn encode_rgba_frames_to_gif(frames: &[CapturedImage], fps: u32) -> Result<V
             .set_repeat(gif::Repeat::Infinite)
             .context("gif::Encoder::set_repeat failed")?;
 
-        for frame in frames {
+        // Deduplicate consecutive identical frames by accumulating delay_cs (dramatically shrinks static GIFs)
+        let mut idx = 0usize;
+        while idx < frames.len() {
+            let frame = &frames[idx];
             if frame.width as u16 != w || frame.height as u16 != h {
+                idx += 1;
                 continue;
+            }
+            let mut acc_delay = delay_cs;
+            let mut next = idx + 1;
+            while next < frames.len()
+                && frames[next].width == frame.width
+                && frames[next].height == frame.height
+                && frames[next].rgba == frame.rgba
+                && acc_delay <= 600
+            {
+                acc_delay = acc_delay.saturating_add(delay_cs);
+                next += 1;
             }
             let mut pixels = frame.rgba.clone();
             let mut gf = gif::Frame::from_rgba_speed(w, h, &mut pixels, 10);
-            gf.delay = delay_cs;
+            gf.delay = acc_delay;
             encoder
                 .write_frame(&gf)
                 .context("gif::Encoder::write_frame failed")?;
+            idx = next;
         }
     }
     Ok(out)
@@ -78,16 +99,25 @@ pub fn save_rgba_frames_to_gif(frames: &[CapturedImage], fps: u32, path: &Path) 
     Ok(())
 }
 
-// 0 = recording, 1 = stop & save, 2 = cancel
+// 0 = recording, 1 = stop & save, 2 = cancel, 3 = paused
 const REC_STATE_RUNNING: u8 = 0;
 const REC_STATE_SAVE: u8 = 1;
 const REC_STATE_CANCEL: u8 = 2;
+const REC_STATE_PAUSED: u8 = 3;
+
+const HK_GIF_PAUSE: i32 = 9101;
+const HK_GIF_STOP: i32 = 9102;
 
 struct GifBarState {
     started: Instant,
     fps: u32,
     state_flag: Arc<AtomicU8>,
+    frame_count: Arc<AtomicU32>,
     font: HFONT,
+    bar_w: i32,
+    bar_h: i32,
+    dpi_scale: f32,
+    pause_btn: RECT,
     stop_btn: RECT,
     cancel_btn: RECT,
 }
@@ -264,15 +294,41 @@ unsafe extern "system" fn gif_bar_wnd_proc(
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
                 let _ = SetTimer(hwnd, 1, 200, None);
+                let _ = RegisterHotKey(hwnd, HK_GIF_PAUSE, HOT_KEY_MODIFIERS(0), VK_F8.0 as u32);
+                let _ = RegisterHotKey(hwnd, HK_GIF_STOP, HOT_KEY_MODIFIERS(0), VK_F9.0 as u32);
             }
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_HOTKEY => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut GifBarState;
+            if !ptr.is_null() {
+                let st = unsafe { &*ptr };
+                if wparam.0 as i32 == HK_GIF_PAUSE {
+                    let cur = st.state_flag.load(Ordering::Acquire);
+                    if cur == REC_STATE_RUNNING {
+                        st.state_flag.store(REC_STATE_PAUSED, Ordering::Release);
+                    } else if cur == REC_STATE_PAUSED {
+                        st.state_flag.store(REC_STATE_RUNNING, Ordering::Release);
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                } else if wparam.0 as i32 == HK_GIF_STOP {
+                    st.state_flag.store(REC_STATE_SAVE, Ordering::Release);
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut GifBarState;
             if !ptr.is_null() {
                 let st = unsafe { &*ptr };
-                if st.state_flag.load(Ordering::Acquire) != REC_STATE_RUNNING {
+                let cur = st.state_flag.load(Ordering::Acquire);
+                if cur != REC_STATE_RUNNING && cur != REC_STATE_PAUSED {
                     unsafe {
                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
@@ -294,33 +350,109 @@ unsafe extern "system" fn gif_bar_wnd_proc(
                     let bg_rc = RECT {
                         left: 0,
                         top: 0,
-                        right: 320,
-                        bottom: 36,
+                        right: st.bar_w,
+                        bottom: st.bar_h,
                     };
+                    let paused = st.state_flag.load(Ordering::Acquire) == REC_STATE_PAUSED;
+                    let frames = st.frame_count.load(Ordering::Relaxed);
+                    let secs = st.started.elapsed().as_secs();
+                    let rad = (7.0 * st.dpi_scale).round() as i32;
                     unsafe {
-                        let bg = CreateSolidBrush(COLORREF(0x0024201E));
+                        let bg = CreateSolidBrush(COLORREF(0x002B221E)); // M3 Dark Slate #1E222B
+                        let border = CreatePen(PS_SOLID, 1, COLORREF(0x00524138));
+                        let no_pen = CreatePen(PS_NULL, 0, COLORREF(0));
                         FillRect(hdc, &bg_rc, bg);
+                        let pp = SelectObject(hdc, HGDIOBJ(border.0));
+                        let pb = SelectObject(hdc, HGDIOBJ(bg.0));
+                        let _ = RoundRect(hdc, 0, 0, st.bar_w, st.bar_h, rad, rad);
+                        SelectObject(hdc, pb);
+                        SelectObject(hdc, pp);
                         let _ = DeleteObject(HGDIOBJ(bg.0));
+                        let _ = DeleteObject(HGDIOBJ(border.0));
 
-                        let secs = st.started.elapsed().as_secs();
-                        let label = format!("● REC {:02}:{:02} ({}fps)", secs / 60, secs % 60, st.fps);
-                        let lbl_rc = RECT {
-                            left: 8,
-                            top: 4,
-                            right: 162,
-                            bottom: 32,
+                        let dot = if paused {
+                            "⏸"
+                        } else if (st.started.elapsed().as_millis() / 500) % 2 == 0 {
+                            "●"
+                        } else {
+                            "○"
                         };
-                        draw_bar_text(hdc, st.font, &lbl_rc, &label, COLORREF(0x005555FF));
+                        let label = format!(
+                            "{dot} {:02}:{:02} · {}帧",
+                            secs / 60,
+                            secs % 60,
+                            frames
+                        );
+                        let lbl_rc = RECT {
+                            left: (8.0 * st.dpi_scale).round() as i32,
+                            top: 2,
+                            right: st.pause_btn.left - 4,
+                            bottom: st.bar_h - 2,
+                        };
+                        let lbl_col = if paused {
+                            COLORREF(0x000B9EF5) // Amber
+                        } else {
+                            COLORREF(0x005555FF) // Red
+                        };
+                        draw_bar_text(hdc, st.font, &lbl_rc, &label, lbl_col);
 
-                        let stop_bg = CreateSolidBrush(COLORREF(0x005E9C3C));
-                        FillRect(hdc, &st.stop_btn, stop_bg);
+                        let pause_bg = CreateSolidBrush(if paused {
+                            COLORREF(0x00EB6325)
+                        } else {
+                            COLORREF(0x004B3B33)
+                        });
+                        let pp = SelectObject(hdc, HGDIOBJ(no_pen.0));
+                        let pb = SelectObject(hdc, HGDIOBJ(pause_bg.0));
+                        let _ = RoundRect(
+                            hdc,
+                            st.pause_btn.left,
+                            st.pause_btn.top,
+                            st.pause_btn.right,
+                            st.pause_btn.bottom,
+                            rad,
+                            rad,
+                        );
+                        SelectObject(hdc, pb);
+                        let _ = DeleteObject(HGDIOBJ(pause_bg.0));
+                        draw_bar_text(
+                            hdc,
+                            st.font,
+                            &st.pause_btn,
+                            if paused { "继续(F8)" } else { "暂停(F8)" },
+                            COLORREF(0x00FFFFFF),
+                        );
+
+                        let stop_bg = CreateSolidBrush(COLORREF(0x004AA316));
+                        let pb = SelectObject(hdc, HGDIOBJ(stop_bg.0));
+                        let _ = RoundRect(
+                            hdc,
+                            st.stop_btn.left,
+                            st.stop_btn.top,
+                            st.stop_btn.right,
+                            st.stop_btn.bottom,
+                            rad,
+                            rad,
+                        );
+                        SelectObject(hdc, pb);
                         let _ = DeleteObject(HGDIOBJ(stop_bg.0));
-                        draw_bar_text(hdc, st.font, &st.stop_btn, "Stop & Save", COLORREF(0x00FFFFFF));
+                        draw_bar_text(hdc, st.font, &st.stop_btn, "完成(F9)", COLORREF(0x00FFFFFF));
 
-                        let cancel_bg = CreateSolidBrush(COLORREF(0x00403A36));
-                        FillRect(hdc, &st.cancel_btn, cancel_bg);
+                        let cancel_bg = CreateSolidBrush(COLORREF(0x002626DC));
+                        let pb = SelectObject(hdc, HGDIOBJ(cancel_bg.0));
+                        let _ = RoundRect(
+                            hdc,
+                            st.cancel_btn.left,
+                            st.cancel_btn.top,
+                            st.cancel_btn.right,
+                            st.cancel_btn.bottom,
+                            rad,
+                            rad,
+                        );
+                        SelectObject(hdc, pb);
+                        SelectObject(hdc, pp);
                         let _ = DeleteObject(HGDIOBJ(cancel_bg.0));
-                        draw_bar_text(hdc, st.font, &st.cancel_btn, "Cancel", COLORREF(0x00FFFFFF));
+                        let _ = DeleteObject(HGDIOBJ(no_pen.0));
+                        draw_bar_text(hdc, st.font, &st.cancel_btn, "取消", COLORREF(0x00FFFFFF));
                     }
                 }
                 unsafe {
@@ -335,7 +467,24 @@ unsafe extern "system" fn gif_bar_wnd_proc(
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut GifBarState;
             if !ptr.is_null() {
                 let st = unsafe { &*ptr };
-                if x >= st.stop_btn.left
+                if x >= st.pause_btn.left
+                    && x < st.pause_btn.right
+                    && y >= st.pause_btn.top
+                    && y < st.pause_btn.bottom
+                {
+                    let cur = st.state_flag.load(Ordering::Acquire);
+                    st.state_flag.store(
+                        if cur == REC_STATE_PAUSED {
+                            REC_STATE_RUNNING
+                        } else {
+                            REC_STATE_PAUSED
+                        },
+                        Ordering::Release,
+                    );
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                } else if x >= st.stop_btn.left
                     && x < st.stop_btn.right
                     && y >= st.stop_btn.top
                     && y < st.stop_btn.bottom
@@ -372,12 +521,27 @@ unsafe extern "system" fn gif_bar_wnd_proc(
                     unsafe {
                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
+                } else if vk == VK_SPACE.0 || vk == VK_F8.0 {
+                    let cur = st.state_flag.load(Ordering::Acquire);
+                    st.state_flag.store(
+                        if cur == REC_STATE_PAUSED {
+                            REC_STATE_RUNNING
+                        } else {
+                            REC_STATE_PAUSED
+                        },
+                        Ordering::Release,
+                    );
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             }
             LRESULT(0)
         }
         WM_CLOSE => {
             unsafe {
+                let _ = UnregisterHotKey(hwnd, HK_GIF_PAUSE);
+                let _ = UnregisterHotKey(hwnd, HK_GIF_STOP);
                 let _ = KillTimer(hwnd, 1);
                 let _ = DestroyWindow(hwnd);
             }
@@ -440,12 +604,14 @@ pub fn run_region_gif_recorder(
 
     let eff_fps = fps.clamp(5, 20);
     let state_flag = Arc::new(AtomicU8::new(REC_STATE_RUNNING));
+    let frame_count = Arc::new(AtomicU32::new(0));
     let capture_done = Arc::new(AtomicBool::new(false));
     let frames_out: Arc<std::sync::Mutex<Vec<CapturedImage>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
     // Spawn frame capture thread
     let flag_cap = Arc::clone(&state_flag);
+    let count_cap = Arc::clone(&frame_count);
     let done_cap = Arc::clone(&capture_done);
     let frames_cap = Arc::clone(&frames_out);
     let max_dur = Duration::from_secs(max_duration_secs.clamp(3, 60));
@@ -455,7 +621,15 @@ pub fn run_region_gif_recorder(
         .name("DangbeiGifCapture".to_owned())
         .spawn(move || {
             let started = Instant::now();
-            while flag_cap.load(Ordering::Acquire) == REC_STATE_RUNNING {
+            loop {
+                let cur = flag_cap.load(Ordering::Acquire);
+                if cur == REC_STATE_SAVE || cur == REC_STATE_CANCEL {
+                    break;
+                }
+                if cur == REC_STATE_PAUSED {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
                 if started.elapsed() >= max_dur {
                     flag_cap.store(REC_STATE_SAVE, Ordering::Release);
                     break;
@@ -464,6 +638,7 @@ pub fn run_region_gif_recorder(
                 if let Ok(frame) = capture_region(norm) {
                     if let Ok(mut guard) = frames_cap.lock() {
                         guard.push(frame);
+                        count_cap.store(guard.len() as u32, Ordering::Relaxed);
                     }
                 }
                 let elapsed = tick.elapsed();
@@ -482,11 +657,35 @@ pub fn run_region_gif_recorder(
     } else {
         Vec::new()
     };
-    let font = unsafe {
-        CreateFontW(14, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"))
+    let dpi_scale = {
+        let dpi = unsafe { GetDpiForSystem() };
+        if dpi >= 96 {
+            (dpi as f32 / 96.0).clamp(1.0, 3.0)
+        } else {
+            1.0
+        }
     };
-    let bar_w = 320;
-    let bar_h = 36;
+    let sc = |v: i32| ((v as f32) * dpi_scale).round().max(1.0) as i32;
+    let font = unsafe {
+        CreateFontW(
+            -sc(14),
+            0,
+            0,
+            0,
+            500,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            w!("Microsoft YaHei UI"),
+        )
+    };
+    let bar_w = sc(390);
+    let bar_h = sc(40);
     let screen = unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -495,23 +694,45 @@ pub fn run_region_gif_recorder(
         ScreenRect::from_xywh(vx, vy, vw, vh)
     };
     let (bar_x, bar_y) = compute_bar_position(norm, screen, bar_w, bar_h);
+    let pad_y = sc(6);
+    let btn_b = bar_h - pad_y;
+    let gap = sc(6);
+    let cancel_w = sc(54);
+    let stop_w = sc(82);
+    let pause_w = sc(82);
+    let cancel_r = bar_w - sc(8);
+    let cancel_l = cancel_r - cancel_w;
+    let stop_r = cancel_l - gap;
+    let stop_l = stop_r - stop_w;
+    let pause_r = stop_l - gap;
+    let pause_l = pause_r - pause_w;
 
     let bar_state = Box::new(GifBarState {
         started: Instant::now(),
         fps: eff_fps,
         state_flag: Arc::clone(&state_flag),
+        frame_count: Arc::clone(&frame_count),
         font,
+        bar_w,
+        bar_h,
+        dpi_scale,
+        pause_btn: RECT {
+            left: pause_l,
+            top: pad_y,
+            right: pause_r,
+            bottom: btn_b,
+        },
         stop_btn: RECT {
-            left: 168,
-            top: 5,
-            right: 250,
-            bottom: 31,
+            left: stop_l,
+            top: pad_y,
+            right: stop_r,
+            bottom: btn_b,
         },
         cancel_btn: RECT {
-            left: 256,
-            top: 5,
-            right: 314,
-            bottom: 31,
+            left: cancel_l,
+            top: pad_y,
+            right: cancel_r,
+            bottom: btn_b,
         },
     });
     let ptr = Box::into_raw(bar_state);
