@@ -1,0 +1,43 @@
+[package]
+name = "app-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dangbei-suite"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+audio-win = { path = "../audio-win" }
+capture-win = { path = "../capture-win" }
+core-proto = { path = "../core-proto" }
+eframe.workspace = true
+image.workspace = true
+muda.workspace = true
+ocr-engine = { path = "../ocr-engine" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+translator = { path = "../translator" }
+tray-icon.workspace = true
+ureq.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+zip.workspace = true
