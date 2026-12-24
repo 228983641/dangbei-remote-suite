@@ -4,7 +4,7 @@ use core_proto::key_mapper::{
     ACTION_CATALOG, REMOTE_BUTTONS, default_button_actions, default_button_double_actions,
     default_button_long_actions,
 };
-use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke, Vec2};
 
 use crate::ui::UiState;
 use crate::ui::remote_svg::draw_dangbei_remote;
@@ -90,10 +90,12 @@ fn draw_key_card(
     btn_id: &'static str,
     is_left: bool,
     col_width: f32,
-) -> (bool, bool, Pos2) {
+) -> (bool, Option<&'static str>, bool, Pos2) {
     let selected = state.selected_button_id == btn_id;
     let border_col = if selected { ACCENT_CYAN } else { BORDER_SUBTLE };
     let bg_col = if selected { ACCENT_SOFT } else { BG_CARD };
+    let mut clicked_gesture: Option<&'static str> = None;
+    let mut name_clicked = false;
 
     let resp = egui::Frame::NONE
         .fill(bg_col)
@@ -113,18 +115,27 @@ fn draw_key_card(
                     "voice" => ACCENT_CYAN,
                     _ => TEXT_PRIMARY,
                 };
-                ui.allocate_ui_with_layout(
-                    Vec2::new(name_w, 36.0),
-                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                    |ui| {
-                        ui.label(
-                            RichText::new(short_btn_name(btn_id))
-                                .size(12.2)
-                                .strong()
-                                .color(name_color),
-                        );
-                    },
-                );
+                let name_resp = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(name_w, 36.0),
+                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        |ui| {
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new(short_btn_name(btn_id))
+                                        .size(12.2)
+                                        .strong()
+                                        .color(name_color),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                        },
+                    )
+                    .inner;
+                if name_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    name_clicked = true;
+                }
 
                 if btn_id == "voice" {
                     egui::Frame::NONE
@@ -163,10 +174,14 @@ fn draw_key_card(
                         .unwrap_or("none");
 
                     let slot_w = ((slots_total_w - 8.0) / 3.0).max(52.0);
-                    for (gesture_lbl, val) in [("单击", sv), ("双击", dv), ("长按", lv)] {
+                    for (gesture_key, gesture_lbl, val) in [
+                        ("single", "单击", sv),
+                        ("double", "双击", dv),
+                        ("long", "长按", lv),
+                    ] {
                         let is_set = !val.is_empty() && val != "none";
                         ui.allocate_ui_with_layout(
-                            Vec2::new(slot_w, 36.0),
+                            Vec2::new(slot_w, 38.0),
                             egui::Layout::top_down(egui::Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -178,23 +193,30 @@ fn draw_key_card(
                                 let (pill_bg, val_col) = if is_set {
                                     (M3_PRIMARY_CONTAINER, M3_ON_PRIMARY_CONTAINER)
                                 } else {
-                                    (Color32::TRANSPARENT, Color32::from_rgb(148, 163, 184))
+                                    (BG_ELEVATED, Color32::from_rgb(120, 130, 145))
                                 };
-                                egui::Frame::NONE
-                                    .fill(pill_bg)
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::symmetric(4, 2))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width((slot_w - 10.0).max(40.0));
-                                        ui.vertical_centered(|ui| {
-                                            ui.label(
-                                                RichText::new(short_action_label(val))
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(val_col),
-                                            );
-                                        });
-                                    });
+                                let btn = egui::Button::new(
+                                    RichText::new(short_action_label(val))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(val_col),
+                                )
+                                .fill(pill_bg)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new((slot_w - 6.0).max(46.0), 20.0));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!(
+                                        "点击设置「{}」的{}动作",
+                                        short_btn_name(btn_id),
+                                        gesture_lbl
+                                    ))
+                                    .clicked()
+                                {
+                                    clicked_gesture = Some(gesture_key);
+                                }
                             },
                         );
                     }
@@ -203,13 +225,12 @@ fn draw_key_card(
         })
         .response;
 
-    let interact = ui.interact(resp.rect, ui.make_persistent_id(("kcard", btn_id)), Sense::click());
     let anchor = if is_left {
         Pos2::new(resp.rect.right(), resp.rect.center().y)
     } else {
         Pos2::new(resp.rect.left(), resp.rect.center().y)
     };
-    (interact.clicked(), interact.hovered() || resp.hovered(), anchor)
+    (name_clicked || clicked_gesture.is_some(), clicked_gesture, resp.hovered(), anchor)
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
@@ -273,6 +294,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
 
         let mut card_anchors: HashMap<&'static str, (Pos2, bool)> = HashMap::with_capacity(14);
         let mut clicked_id: Option<String> = None;
+        let mut open_picker: Option<(String, String)> = None;
         let mut hovered_card_id: Option<&'static str> = None;
         let mut remote_out = None;
 
@@ -286,10 +308,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     for &bid in &LEFT_KEYS {
-                        let (clk, hov, anchor) = draw_key_card(ui, state, bid, true, side_col_w);
+                        let (clk, gest, hov, anchor) = draw_key_card(ui, state, bid, true, side_col_w);
                         card_anchors.insert(bid, (anchor, true));
                         if clk {
                             clicked_id = Some(bid.to_owned());
+                        }
+                        if let Some(g) = gest {
+                            open_picker = Some((bid.to_owned(), g.to_owned()));
                         }
                         if hov {
                             hovered_card_id = Some(bid);
@@ -327,10 +352,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     for &bid in &RIGHT_KEYS {
-                        let (clk, hov, anchor) = draw_key_card(ui, state, bid, false, side_col_w);
+                        let (clk, gest, hov, anchor) = draw_key_card(ui, state, bid, false, side_col_w);
                         card_anchors.insert(bid, (anchor, false));
                         if clk {
                             clicked_id = Some(bid.to_owned());
+                        }
+                        if let Some(g) = gest {
+                            open_picker = Some((bid.to_owned(), g.to_owned()));
                         }
                         if hov {
                             hovered_card_id = Some(bid);
@@ -385,6 +413,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
 
         if let Some(new_sel) = clicked_id {
             state.selected_button_id = new_sel;
+        }
+        if let Some(picker) = open_picker {
+            state.key_picker_modal = Some(picker);
         }
     });
 
@@ -442,21 +473,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                 STATUS_WARN_BG,
             );
         } else {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 let cur_single = state
                     .config
                     .button_actions
                     .get(btn_def.id)
                     .cloned()
                     .unwrap_or_else(|| "none".to_owned());
-                if let Some(next) = action_selector(ui, "单击", "single_act", &cur_single) {
-                    state
-                        .config
-                        .button_actions
-                        .insert(btn_def.id.to_owned(), next.clone());
-                    state.send_config_patch(serde_json::json!({
-                        "button_actions": { btn_def.id: next }
-                    }));
+                if let Some(next) = action_selector(
+                    ui,
+                    "单击",
+                    &format!("single_act_{}", btn_def.id),
+                    &cur_single,
+                ) {
+                    apply_gesture_action(state, btn_def.id, "single", &next);
                 }
 
                 ui.add_space(8.0);
@@ -466,14 +496,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                     .get(btn_def.id)
                     .cloned()
                     .unwrap_or_else(|| "none".to_owned());
-                if let Some(next) = action_selector(ui, "双击 (260ms)", "double_act", &cur_double) {
-                    state
-                        .config
-                        .button_double_actions
-                        .insert(btn_def.id.to_owned(), next.clone());
-                    state.send_config_patch(serde_json::json!({
-                        "button_double_actions": { btn_def.id: next }
-                    }));
+                if let Some(next) = action_selector(
+                    ui,
+                    "双击",
+                    &format!("double_act_{}", btn_def.id),
+                    &cur_double,
+                ) {
+                    apply_gesture_action(state, btn_def.id, "double", &next);
                 }
 
                 ui.add_space(8.0);
@@ -483,14 +512,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                     .get(btn_def.id)
                     .cloned()
                     .unwrap_or_else(|| "none".to_owned());
-                if let Some(next) = action_selector(ui, "长按 (550ms)", "long_act", &cur_long) {
-                    state
-                        .config
-                        .button_long_actions
-                        .insert(btn_def.id.to_owned(), next.clone());
-                    state.send_config_patch(serde_json::json!({
-                        "button_long_actions": { btn_def.id: next }
-                    }));
+                if let Some(next) = action_selector(
+                    ui,
+                    "长按",
+                    &format!("long_act_{}", btn_def.id),
+                    &cur_long,
+                ) {
+                    apply_gesture_action(state, btn_def.id, "long", &next);
                 }
             });
 
@@ -498,30 +526,193 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("快捷绑定为套件功能：").color(TEXT_MUTED).size(12.5));
                 if ui.add(primary_button("区域截图")).clicked() {
-                    set_single_action(state, btn_def.id, "screenshot_region");
+                    apply_gesture_action(state, btn_def.id, "single", "screenshot_region");
                 }
-                if ui.button("截图 OCR").clicked() {
-                    set_single_action(state, btn_def.id, "screenshot_ocr");
+                if ui.add(tonal_button("截图 OCR")).clicked() {
+                    apply_gesture_action(state, btn_def.id, "single", "screenshot_ocr");
                 }
-                if ui.button("截图翻译").clicked() {
-                    set_single_action(state, btn_def.id, "screenshot_translate");
+                if ui.add(tonal_button("截图翻译")).clicked() {
+                    apply_gesture_action(state, btn_def.id, "single", "screenshot_translate");
                 }
-                if ui.button("置顶贴图").clicked() {
-                    set_single_action(state, btn_def.id, "pin_capture");
+                if ui.add(tonal_button("置顶贴图")).clicked() {
+                    apply_gesture_action(state, btn_def.id, "single", "pin_capture");
                 }
             });
         }
     });
+
+    // 4. Material Design 3 Instant Action Picker Modal (opened by clicking any 单击/双击/长按 pill directly on a key card!)
+    if let Some((modal_btn_id, modal_gesture)) = state.key_picker_modal.clone() {
+        let mut keep_open = true;
+        let gesture_zh = match modal_gesture.as_str() {
+            "double" => "双击 (260ms)",
+            "long" => "长按 (550ms)",
+            _ => "单击",
+        };
+        let current_action = match modal_gesture.as_str() {
+            "double" => state
+                .config
+                .button_double_actions
+                .get(&modal_btn_id)
+                .cloned()
+                .unwrap_or_else(|| "none".to_owned()),
+            "long" => state
+                .config
+                .button_long_actions
+                .get(&modal_btn_id)
+                .cloned()
+                .unwrap_or_else(|| "none".to_owned()),
+            _ => state
+                .config
+                .button_actions
+                .get(&modal_btn_id)
+                .cloned()
+                .unwrap_or_else(|| "none".to_owned()),
+        };
+
+        let mut picked: Option<String> = None;
+        egui::Window::new(format!(
+            "设置「{}」的{}动作",
+            short_btn_name(&modal_btn_id),
+            gesture_zh
+        ))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(620.0, 440.0))
+        .open(&mut keep_open)
+        .show(ui.ctx(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("快捷套件指令：").strong().color(ACCENT_CYAN));
+                for (aid, lbl) in [
+                    ("screenshot_region", "区域截图"),
+                    ("screenshot_ocr", "截图 OCR"),
+                    ("screenshot_translate", "截图翻译"),
+                    ("pin_capture", "置顶贴图"),
+                    ("none", "清除 / 不映射"),
+                ] {
+                    let is_cur = current_action == aid;
+                    let resp = if is_cur {
+                        ui.add(primary_button(&format!("✓ {lbl}")))
+                    } else {
+                        ui.add(tonal_button(lbl))
+                    };
+                    if resp.clicked() {
+                        picked = Some(aid.to_owned());
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                let mut last_group = "";
+                let mut group_items: Vec<&core_proto::key_mapper::ActionDef> = Vec::new();
+                let flush_group = |ui: &mut egui::Ui,
+                                   grp: &str,
+                                   items: &[&core_proto::key_mapper::ActionDef],
+                                   cur: &str,
+                                   picked: &mut Option<String>| {
+                    if items.is_empty() {
+                        return;
+                    }
+                    ui.label(RichText::new(grp).size(12.0).strong().color(TEXT_MUTED));
+                    ui.add_space(4.0);
+                    egui::Grid::new(("modal_grp", grp))
+                        .num_columns(3)
+                        .spacing([8.0, 6.0])
+                        .show(ui, |ui| {
+                            for (i, def) in items.iter().enumerate() {
+                                let is_cur = cur == def.id;
+                                let label = if is_cur {
+                                    format!("✓ {}", def.label)
+                                } else {
+                                    def.label.to_owned()
+                                };
+                                let btn = if is_cur {
+                                    egui::Button::new(
+                                        RichText::new(label)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(M3_ON_PRIMARY_CONTAINER),
+                                    )
+                                    .fill(M3_PRIMARY_CONTAINER)
+                                    .stroke(Stroke::new(1.2, ACCENT_CYAN))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .min_size(Vec2::new(186.0, 30.0))
+                                } else {
+                                    egui::Button::new(
+                                        RichText::new(label).size(12.0).color(TEXT_PRIMARY),
+                                    )
+                                    .fill(BG_CARD)
+                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .min_size(Vec2::new(186.0, 30.0))
+                                };
+                                if ui.add(btn).clicked() {
+                                    *picked = Some(def.id.to_owned());
+                                }
+                                if i % 3 == 2 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    ui.add_space(10.0);
+                };
+
+                for def in ACTION_CATALOG.iter() {
+                    if def.group != last_group {
+                        flush_group(ui, last_group, &group_items, &current_action, &mut picked);
+                        group_items.clear();
+                        last_group = def.group;
+                    }
+                    group_items.push(def);
+                }
+                flush_group(ui, last_group, &group_items, &current_action, &mut picked);
+            });
+        });
+
+        if let Some(new_action) = picked {
+            apply_gesture_action(state, &modal_btn_id, &modal_gesture, &new_action);
+            state.key_picker_modal = None;
+        } else if !keep_open || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.key_picker_modal = None;
+        }
+    }
 }
 
-fn set_single_action(state: &mut UiState, btn_id: &str, action: &str) {
-    state
-        .config
-        .button_actions
-        .insert(btn_id.to_owned(), action.to_owned());
-    state.send_config_patch(serde_json::json!({
-        "button_actions": { btn_id: action }
-    }));
+fn apply_gesture_action(state: &mut UiState, btn_id: &str, gesture: &str, action: &str) {
+    match gesture {
+        "double" => {
+            state
+                .config
+                .button_double_actions
+                .insert(btn_id.to_owned(), action.to_owned());
+            state.send_config_patch(serde_json::json!({
+                "button_double_actions": { btn_id: action }
+            }));
+        }
+        "long" => {
+            state
+                .config
+                .button_long_actions
+                .insert(btn_id.to_owned(), action.to_owned());
+            state.send_config_patch(serde_json::json!({
+                "button_long_actions": { btn_id: action }
+            }));
+        }
+        _ => {
+            state
+                .config
+                .button_actions
+                .insert(btn_id.to_owned(), action.to_owned());
+            state.send_config_patch(serde_json::json!({
+                "button_actions": { btn_id: action }
+            }));
+        }
+    }
 }
 
 fn action_selector(
@@ -540,7 +731,7 @@ fn action_selector(
             .selected_text(action_label(&selected))
             .show_ui(ui, |ui| {
                 let mut last_group = "";
-                for def in ACTION_CATALOG {
+                for def in ACTION_CATALOG.iter() {
                     if def.group != last_group {
                         if !last_group.is_empty() {
                             ui.separator();

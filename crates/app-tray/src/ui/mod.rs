@@ -107,6 +107,7 @@ pub struct UiState {
     pub devices: Vec<AudioDeviceItem>,
     pub tray_connected: bool,
     pub selected_button_id: String,
+    pub key_picker_modal: Option<(String, String)>,
     pub ocr_source_text: String,
     pub ocr_translated_text: String,
     pub ocr_meta_line: String,
@@ -146,6 +147,7 @@ impl UiState {
             devices: Vec::new(),
             tray_connected: false,
             selected_button_id: "side_red".to_owned(),
+            key_picker_modal: None,
             ocr_source_text: String::new(),
             ocr_translated_text: String::new(),
             ocr_meta_line: String::new(),
@@ -410,8 +412,25 @@ fn spawn_ui_worker(cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvt>, ctx: 
                         Ok(st) => {
                             let _ = evt_tx.send(WorkerEvt::Status(st, true));
                         }
-                        Err(e) => {
-                            let _ = evt_tx.send(WorkerEvt::Toast(format!("启动失败: {e}")));
+                        Err(_) => {
+                            if let Ok(exe) = std::env::current_exe() {
+                                let _ = std::process::Command::new("explorer.exe")
+                                    .arg(exe.as_os_str())
+                                    .spawn();
+                                thread::sleep(Duration::from_millis(1200));
+                                match client.start_service() {
+                                    Ok(st) => {
+                                        let _ = evt_tx.send(WorkerEvt::Status(st, true));
+                                        let _ = evt_tx.send(WorkerEvt::Toast(
+                                            "已自动拉起后台托盘并启动桥接".to_owned(),
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        let _ = evt_tx
+                                            .send(WorkerEvt::Toast(format!("启动失败: {e}")));
+                                    }
+                                }
+                            }
                         }
                     },
                     WorkerCmd::StopService => match client.stop_service() {

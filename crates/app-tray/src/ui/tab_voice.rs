@@ -84,11 +84,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                             });
                         })
                         .response;
-                    let inter = ui.interact(
-                        resp.rect,
-                        ui.make_persistent_id(("ime_card", preset.id)),
-                        egui::Sense::click(),
-                    );
+                    let inter = ui
+                        .interact(
+                            resp.rect,
+                            ui.make_persistent_id(("ime_card", preset.id)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if inter.clicked() {
                         state.config.ime_preset = preset.id.to_owned();
                         state.send_apply_preset(preset.id);
@@ -185,7 +187,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
             {
                 state.config.voice_stop_timeout_ms = u64::from(tail_ms);
             }
-            if ui.button("应用延迟").clicked() {
+            if ui.add(crate::ui::theme::tonal_button("应用延迟")).clicked() {
                 state.send_config_patch(serde_json::json!({
                     "voice_stop_timeout_ms": state.config.voice_stop_timeout_ms
                 }));
@@ -194,7 +196,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
 
         let mut auto_send = state.config.auto_send_after_voice;
         if ui
-            .checkbox(&mut auto_send, "⚡ 语音结束后自动发送 Enter（适合 AI 对话连续口述）")
+            .checkbox(&mut auto_send, "语音结束后自动发送 Enter（适合 AI 对话连续口述）")
             .changed()
         {
             state.config.auto_send_after_voice = auto_send;
@@ -207,8 +209,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
 
         ui.horizontal(|ui| {
             if state.status.mic_test_recording {
-                ui.colored_label(STATUS_WARN, "🎙️ 正在录音试音（请按住遥控器语音键说话）...");
-            } else if ui.button("🎤 开始试音 (录制 5 秒 16kHz WAV)").clicked() {
+                ui.colored_label(STATUS_WARN, "正在录音试音（请按住遥控器语音键说话）...");
+            } else if ui.add(crate::ui::theme::tonal_button("开始试音（录制 5 秒 16kHz WAV）")).clicked() {
                 state.send_start_mic_test();
             }
 
