@@ -14,10 +14,10 @@ use audio_win::send_input::{WinHotkeyExecutor, tap_hotkey};
 use audio_win::wasapi::{AudioDeviceInfo, VirtualMicSink, list_output_devices};
 use audio_win::window_ops::{ActionCallbacks, SuiteAction, execute_action};
 use capture_win::{
-    CapturedImage, OverlayAction, PinCallbacks, PinHandle, ScreenRect, capture_region,
-    copy_image_rgba, copy_text, read_clipboard_text, render_text_card, run_region_gif_recorder,
-    run_scroll_capture, run_selection_overlay, spawn_pin_from_clipboard, spawn_pin_from_file,
-    spawn_pin_window_with_callbacks,
+    CapturedImage, OverlayAction, OverlayCallbacks, OverlayTextLine, PinCallbacks, PinHandle,
+    ScreenRect, capture_region, copy_image_rgba, copy_text, read_clipboard_text, render_text_card,
+    run_region_gif_recorder, run_scroll_capture, run_selection_overlay_with_callbacks,
+    spawn_pin_from_clipboard, spawn_pin_from_file, spawn_pin_window_with_callbacks,
 };
 use core_proto::config::{APP_VERSION, AppConfig};
 use core_proto::hbg_decoder::StreamingHbgDecoder;
@@ -994,13 +994,72 @@ impl HbgBridge {
             }
         }
 
-        let Some(overlay_res) = run_selection_overlay(cfg.capture.auto_snap_windows)? else {
+        let overlay_callbacks = {
+            let ocr_cfg = cfg.ocr.clone();
+            let tr_cfg = cfg.translation.clone();
+            let ocr_worker = Arc::clone(&self.ocr_worker);
+            OverlayCallbacks {
+                on_ocr: Some(Arc::new(move |img: &CapturedImage| {
+                    let res = run_ocr_for_tray(img, &ocr_cfg, &ocr_worker)
+                        .map_err(|e| e.to_string())?;
+                    Ok(res
+                        .lines
+                        .into_iter()
+                        .map(|l| OverlayTextLine {
+                            text: l.text,
+                            bbox: l.bbox,
+                        })
+                        .collect())
+                })),
+                on_translate: Some(Arc::new(move |lines: &[String]| {
+                    if lines.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let router = TranslatorRouter::from_config(&tr_cfg);
+                    let joined = lines.join("\n");
+                    let req = TranslateRequest::to_target(&joined, &tr_cfg.target_lang);
+                    let tr = router.translate(&req).map_err(|e| e.to_string())?;
+                    let split: Vec<String> = tr
+                        .translated_text
+                        .lines()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if split.len() == lines.len() {
+                        return Ok(split);
+                    }
+                    // Fallback: translate each line individually if line count changed (up to 16 lines)
+                    if lines.len() <= 16 {
+                        let mut out = Vec::with_capacity(lines.len());
+                        for line in lines {
+                            let r = TranslateRequest::to_target(line, &tr_cfg.target_lang);
+                            match router.translate(&r) {
+                                Ok(t) if !t.translated_text.trim().is_empty() => {
+                                    out.push(t.translated_text.trim().to_owned());
+                                }
+                                _ => out.push(line.clone()),
+                            }
+                        }
+                        return Ok(out);
+                    }
+                    let mut out = split;
+                    out.resize(lines.len(), String::new());
+                    Ok(out)
+                })),
+            }
+        };
+
+        let Some(overlay_res) =
+            run_selection_overlay_with_callbacks(cfg.capture.auto_snap_windows, overlay_callbacks)?
+        else {
             return Ok(());
         };
         self.persist_last_region(overlay_res.region);
 
-        // A3: Scrolling Long Screenshot
-        if action == SuiteAction::ScreenshotScroll {
+        // A3: Scrolling Long Screenshot (triggered via hotkey/menu OR toolbar "长截图" button)
+        if action == SuiteAction::ScreenshotScroll
+            || overlay_res.action == OverlayAction::ScrollCapture
+        {
             self.inner.lock().unwrap().last_activity =
                 "📜 正在自动滚动拼接长截图（按 Esc 可提前结束）...".to_owned();
             let stitched = run_scroll_capture(overlay_res.region, 24, 320)?;
@@ -1015,8 +1074,8 @@ impl HbgBridge {
             return Ok(());
         }
 
-        // E1: Pure-Rust Region GIF Recording
-        if action == SuiteAction::RecordGif {
+        // E1: Pure-Rust Region GIF Recording (triggered via hotkey/menu OR toolbar "录GIF" button)
+        if action == SuiteAction::RecordGif || overlay_res.action == OverlayAction::RecordGif {
             let gif_path = build_capture_path(&cfg.capture.save_dir, "dangbei_rec", "gif")?;
             self.inner.lock().unwrap().last_activity =
                 "🎞️ 正在录制区域 GIF（点击 Stop & Save 或按 Enter/F9 停止）...".to_owned();
@@ -1040,7 +1099,7 @@ impl HbgBridge {
         };
 
         match chosen_action {
-            OverlayAction::Cancel => {}
+            OverlayAction::Cancel | OverlayAction::ScrollCapture | OverlayAction::RecordGif => {}
             OverlayAction::Copy => {
                 copy_image_rgba(&overlay_res.image)?;
                 if !cfg.capture.save_dir.trim().is_empty() {

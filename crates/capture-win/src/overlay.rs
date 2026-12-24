@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -6,11 +6,11 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POI
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, COLORONCOLOR,
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-    CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GdiFlush, GetDC, HBITMAP, HDC, HFONT,
-    HGDIOBJ, HPEN, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_NULL, PS_SOLID, ReleaseDC,
-    RoundRect, SRCCOPY, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
-    TRANSPARENT,
+    CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GdiFlush, GetDC, HBITMAP, HDC,
+    HFONT, HGDIOBJ, HPEN, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_DASH, PS_NULL,
+    PS_SOLID, Polygon, Polyline, ReleaseDC, RoundRect, SRCCOPY, SelectObject, SetBkMode,
+    SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
@@ -35,6 +35,7 @@ use crate::{CapturedImage, ScreenRect, capture_virtual_screen, clipboard, ensure
 static REGISTER_OVERLAY_CLASS: Once = Once::new();
 const OVERLAY_CLASS_NAME: PCWSTR = w!("DangbeiCaptureOverlayWindow");
 const TIMER_LASER_DECAY: usize = 201;
+const TIMER_INLINE_POLL: usize = 202;
 
 pub const PALETTE_COLORS: [[u8; 4]; 8] = [
     [239, 68, 68, 255],   // Red
@@ -53,8 +54,55 @@ pub enum OverlayAction {
     Pin,
     Ocr,
     Translate,
+    ScrollCapture,
+    RecordGif,
     SavePng,
     Cancel,
+}
+
+/// One OCR text line returned by the in-place overlay OCR callback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayTextLine {
+    pub text: String,
+    /// Bounding box `[x, y, width, height]` in cropped-selection pixel coordinates.
+    pub bbox: [i32; 4],
+}
+
+/// Optional callbacks enabling WeChat-style in-place OCR text selection and in-place
+/// position-aligned translation directly inside the frozen screenshot overlay.
+#[derive(Clone, Default)]
+pub struct OverlayCallbacks {
+    pub on_ocr: Option<
+        Arc<dyn Fn(&CapturedImage) -> std::result::Result<Vec<OverlayTextLine>, String> + Send + Sync>,
+    >,
+    pub on_translate: Option<
+        Arc<dyn Fn(&[String]) -> std::result::Result<Vec<String>, String> + Send + Sync>,
+    >,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineMode {
+    None,
+    OcrLoading,
+    OcrReady,
+    TranslateLoading,
+    TranslateReady,
+}
+
+#[derive(Debug, Clone)]
+struct InlineTextBlock {
+    /// Bounding box in overlay-local coordinates.
+    rect: ScreenRect,
+    source_text: String,
+    translated_text: Option<String>,
+    selected: bool,
+    bg_color: [u8; 3],
+    fg_color: [u8; 3],
+}
+
+enum InlineWorkerMsg {
+    OcrDone(std::result::Result<Vec<OverlayTextLine>, String>),
+    TranslateDone(std::result::Result<Vec<(OverlayTextLine, String)>, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -136,17 +184,26 @@ enum DragState {
         cur_y: i32,
     },
     LaserDrawing,
+    SelectingText {
+        start_x: i32,
+        start_y: i32,
+        cur_x: i32,
+        cur_y: i32,
+    },
 }
 
 struct ToolbarButton {
     id: ToolbarBtnId,
     label: &'static str,
     rect: RECT,
+    row: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolbarBtnId {
+    Separator,
     Tool(ToolMode),
+    MoreToolsToggle,
     Color(usize),
     Stroke(u32),
     MultiToggle,
@@ -154,8 +211,14 @@ enum ToolbarBtnId {
     Redo,
     DeleteAnn,
     Pin,
+    ScrollCapture,
+    RecordGif,
     Ocr,
     Translate,
+    InlineCopySelected,
+    InlineCopyAll,
+    InlineToggleOriginal,
+    InlineExit,
     Save,
     Copy,
     Cancel,
@@ -356,6 +419,14 @@ struct OverlayState {
     cursor_local: POINT,
     created_at: Instant,
     dpi_scale: f32,
+    more_tools_open: bool,
+    hovered_btn: Option<ToolbarBtnId>,
+    callbacks: OverlayCallbacks,
+    inline_mode: InlineMode,
+    inline_lines: Vec<InlineTextBlock>,
+    inline_show_original: bool,
+    inline_status: Option<String>,
+    inline_rx: Option<mpsc::Receiver<InlineWorkerMsg>>,
     gdi: Option<GdiCache>,
     result_slot: Arc<Mutex<Option<OverlayResult>>>,
 }
@@ -369,11 +440,64 @@ fn query_system_dpi_scale() -> f32 {
     }
 }
 
+fn sample_block_colors(img: &CapturedImage, rect: ScreenRect) -> ([u8; 3], [u8; 3]) {
+    let w = img.width as i32;
+    let h = img.height as i32;
+    let l = rect.left.clamp(0, (w - 1).max(0));
+    let r = rect.right.clamp(0, (w - 1).max(0));
+    let t = rect.top.clamp(0, (h - 1).max(0));
+    let b = rect.bottom.clamp(0, (h - 1).max(0));
+
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut cnt = 0u64;
+
+    let step_x = ((r - l) / 8).max(1);
+    let mut x = l;
+    while x <= r {
+        for y in [t.saturating_sub(1), (b + 1).min((h - 1).max(0))] {
+            if let Some([pr, pg, pb, _]) = img.pixel_rgba(x as u32, y as u32) {
+                sum_r += pr as u64;
+                sum_g += pg as u64;
+                sum_b += pb as u64;
+                cnt += 1;
+            }
+        }
+        x += step_x;
+    }
+    if cnt == 0 {
+        return ([248, 250, 252], [24, 28, 36]);
+    }
+    let bg = [
+        (sum_r / cnt) as u8,
+        (sum_g / cnt) as u8,
+        (sum_b / cnt) as u8,
+    ];
+    let luma = 0.299 * bg[0] as f32 + 0.587 * bg[1] as f32 + 0.114 * bg[2] as f32;
+    let fg = if luma > 135.0 {
+        [24, 28, 36]
+    } else {
+        [250, 251, 252]
+    };
+    (bg, fg)
+}
+
 impl OverlayState {
+    #[cfg(test)]
     fn new(
         captured: CapturedImage,
         snap_windows: Vec<WindowRect>,
         result_slot: Arc<Mutex<Option<OverlayResult>>>,
+    ) -> Self {
+        Self::new_with_callbacks(captured, snap_windows, result_slot, OverlayCallbacks::default())
+    }
+
+    fn new_with_callbacks(
+        captured: CapturedImage,
+        snap_windows: Vec<WindowRect>,
+        result_slot: Arc<Mutex<Option<OverlayResult>>>,
+        callbacks: OverlayCallbacks,
     ) -> Self {
         Self {
             captured,
@@ -398,6 +522,14 @@ impl OverlayState {
             cursor_local: POINT { x: 0, y: 0 },
             created_at: Instant::now(),
             dpi_scale: query_system_dpi_scale(),
+            more_tools_open: false,
+            hovered_btn: None,
+            callbacks,
+            inline_mode: InlineMode::None,
+            inline_lines: Vec::new(),
+            inline_show_original: false,
+            inline_status: None,
+            inline_rx: None,
             gdi: None,
             result_slot,
         }
@@ -405,6 +537,14 @@ impl OverlayState {
 
     fn sc(&self, logical_px: i32) -> i32 {
         ((logical_px as f32) * self.dpi_scale).round().max(1.0) as i32
+    }
+
+    fn clear_inline_state(&mut self) {
+        self.inline_mode = InlineMode::None;
+        self.inline_lines.clear();
+        self.inline_show_original = false;
+        self.inline_status = None;
+        self.inline_rx = None;
     }
 
     fn active_color(&self) -> [u8; 4] {
@@ -451,13 +591,15 @@ impl OverlayState {
         }
     }
 
+    /// Re-rasterize committed annotations into `bright_dc`.
+    /// Note: live drag previews are drawn directly via GDI in `paint_overlay` (0ms lag),
+    /// so this is ONLY called on mouse-up / undo / redo / delete, and updates only the
+    /// active selection region when possible for near-instant commits even on 4K displays.
     fn rebuild_annotated_surface(&mut self) {
-        if self.annotations.is_empty() && self.preview_ann.is_none() {
+        if self.annotations.is_empty() {
             self.annotated_cache = None;
         } else {
-            let img = self
-                .annotations
-                .render_onto_with_preview(&self.captured, self.preview_ann.as_ref());
+            let img = self.annotations.render_onto(&self.captured);
             self.annotated_cache = Some(img);
         }
 
@@ -466,17 +608,282 @@ impl OverlayState {
         {
             let src = self.annotated_cache.as_ref().unwrap_or(&self.captured);
             if src.rgba.len() == gdi.bright_len {
+                let w = self.captured.width as usize;
+                let h = self.captured.height as usize;
+                let (y_start, y_end, x_start, x_end) = if let Some(sel) = self.selection {
+                    let norm = sel.normalized();
+                    let pad = 32i32;
+                    (
+                        (norm.top - pad).clamp(0, h as i32) as usize,
+                        (norm.bottom + pad).clamp(0, h as i32) as usize,
+                        (norm.left - pad).clamp(0, w as i32) as usize,
+                        (norm.right + pad).clamp(0, w as i32) as usize,
+                    )
+                } else {
+                    (0, h, 0, w)
+                };
                 unsafe {
                     let _ = GdiFlush();
                     let dst = std::slice::from_raw_parts_mut(gdi.bright_bits, gdi.bright_len);
-                    for (src_px, dst_px) in src.rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                        dst_px[0] = src_px[2];
-                        dst_px[1] = src_px[1];
-                        dst_px[2] = src_px[0];
-                        dst_px[3] = 255;
+                    for y in y_start..y_end {
+                        let row_off = y * w * 4;
+                        let s_row = &src.rgba[row_off + x_start * 4..row_off + x_end * 4];
+                        let d_row = &mut dst[row_off + x_start * 4..row_off + x_end * 4];
+                        for (src_px, dst_px) in
+                            s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4))
+                        {
+                            dst_px[0] = src_px[2];
+                            dst_px[1] = src_px[1];
+                            dst_px[2] = src_px[0];
+                            dst_px[3] = 255;
+                        }
                     }
                 }
             }
+        }
+    }
+
+    fn start_inline_ocr(&mut self, hwnd: HWND) -> bool {
+        let Some(on_ocr) = self.callbacks.on_ocr.clone() else {
+            return false;
+        };
+        let Some(sel) = self.active_local_rect() else {
+            return false;
+        };
+        let norm = sel.normalized();
+        if norm.width() < 4 || norm.height() < 4 {
+            return false;
+        }
+        let screen_sel = self.local_to_screen_rect(norm);
+        let Ok(cropped) = self.captured.crop(screen_sel) else {
+            return false;
+        };
+
+        self.tool = ToolMode::Select;
+        self.more_tools_open = false;
+        self.inline_mode = InlineMode::OcrLoading;
+        self.inline_status = Some("正在原位识别文字…".to_owned());
+        self.inline_show_original = false;
+
+        let (tx, rx) = mpsc::channel();
+        self.inline_rx = Some(rx);
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_INLINE_POLL, 40, None);
+        }
+        std::thread::spawn(move || {
+            let res = on_ocr(&cropped);
+            let _ = tx.send(InlineWorkerMsg::OcrDone(res));
+        });
+        true
+    }
+
+    fn start_inline_translate(&mut self, hwnd: HWND) -> bool {
+        let (Some(on_ocr), Some(on_translate)) = (
+            self.callbacks.on_ocr.clone(),
+            self.callbacks.on_translate.clone(),
+        ) else {
+            return false;
+        };
+        let Some(sel) = self.active_local_rect() else {
+            return false;
+        };
+        let norm = sel.normalized();
+        if norm.width() < 4 || norm.height() < 4 {
+            return false;
+        }
+        let screen_sel = self.local_to_screen_rect(norm);
+        let Ok(cropped) = self.captured.crop(screen_sel) else {
+            return false;
+        };
+
+        // Reuse already-recognized lines if present for this selection
+        let cached_lines: Option<Vec<OverlayTextLine>> = if !self.inline_lines.is_empty() {
+            Some(
+                self.inline_lines
+                    .iter()
+                    .map(|b| OverlayTextLine {
+                        text: b.source_text.clone(),
+                        bbox: [
+                            b.rect.left - norm.left,
+                            b.rect.top - norm.top,
+                            b.rect.width(),
+                            b.rect.height(),
+                        ],
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        self.tool = ToolMode::Select;
+        self.more_tools_open = false;
+        self.inline_mode = InlineMode::TranslateLoading;
+        self.inline_status = Some("正在原位识别并翻译…".to_owned());
+        self.inline_show_original = false;
+
+        let (tx, rx) = mpsc::channel();
+        self.inline_rx = Some(rx);
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_INLINE_POLL, 40, None);
+        }
+        std::thread::spawn(move || {
+            let lines_res = match cached_lines {
+                Some(lines) => Ok(lines),
+                None => on_ocr(&cropped),
+            };
+            let msg = match lines_res {
+                Err(e) => InlineWorkerMsg::TranslateDone(Err(e)),
+                Ok(lines) if lines.is_empty() => InlineWorkerMsg::TranslateDone(Ok(Vec::new())),
+                Ok(lines) => {
+                    let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+                    match on_translate(&texts) {
+                        Ok(translated) => {
+                            let pairs = lines
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, l)| {
+                                    let t = translated
+                                        .get(i)
+                                        .cloned()
+                                        .unwrap_or_else(|| l.text.clone());
+                                    (l, t)
+                                })
+                                .collect();
+                            InlineWorkerMsg::TranslateDone(Ok(pairs))
+                        }
+                        Err(e) => InlineWorkerMsg::TranslateDone(Err(e)),
+                    }
+                }
+            };
+            let _ = tx.send(msg);
+        });
+        true
+    }
+
+    fn poll_inline_worker(&mut self, hwnd: HWND) -> bool {
+        let Some(rx) = &self.inline_rx else {
+            return false;
+        };
+        let Ok(msg) = rx.try_recv() else {
+            return false;
+        };
+        self.inline_rx = None;
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_INLINE_POLL);
+        }
+        let sel = self
+            .active_local_rect()
+            .map(|r| r.normalized())
+            .unwrap_or(ScreenRect::new(0, 0, 0, 0));
+
+        match msg {
+            InlineWorkerMsg::OcrDone(Ok(lines)) => {
+                self.inline_lines = lines
+                    .into_iter()
+                    .filter(|l| !l.text.trim().is_empty())
+                    .map(|l| {
+                        let r = ScreenRect::from_xywh(
+                            sel.left + l.bbox[0].max(0),
+                            sel.top + l.bbox[1].max(0),
+                            l.bbox[2].max(16),
+                            l.bbox[3].max(16),
+                        );
+                        let (bg_color, fg_color) = sample_block_colors(&self.captured, r);
+                        InlineTextBlock {
+                            rect: r,
+                            source_text: l.text,
+                            translated_text: None,
+                            selected: false,
+                            bg_color,
+                            fg_color,
+                        }
+                    })
+                    .collect();
+                self.inline_mode = InlineMode::OcrReady;
+                if self.inline_lines.is_empty() {
+                    self.inline_status = Some("未在选区内检测到文字".to_owned());
+                } else {
+                    self.inline_status = Some(format!(
+                        "识别到 {} 行 · 点击或拖框选字，Ctrl+C 复制",
+                        self.inline_lines.len()
+                    ));
+                }
+            }
+            InlineWorkerMsg::OcrDone(Err(e)) => {
+                self.inline_mode = InlineMode::None;
+                self.inline_status = Some(format!("OCR 失败: {e}"));
+            }
+            InlineWorkerMsg::TranslateDone(Ok(pairs)) => {
+                self.inline_lines = pairs
+                    .into_iter()
+                    .filter(|(l, _)| !l.text.trim().is_empty())
+                    .map(|(l, tr)| {
+                        let r = ScreenRect::from_xywh(
+                            sel.left + l.bbox[0].max(0),
+                            sel.top + l.bbox[1].max(0),
+                            l.bbox[2].max(16),
+                            l.bbox[3].max(16),
+                        );
+                        let (bg_color, fg_color) = sample_block_colors(&self.captured, r);
+                        InlineTextBlock {
+                            rect: r,
+                            source_text: l.text,
+                            translated_text: Some(tr),
+                            selected: false,
+                            bg_color,
+                            fg_color,
+                        }
+                    })
+                    .collect();
+                self.inline_mode = InlineMode::TranslateReady;
+                self.inline_show_original = false;
+                if self.inline_lines.is_empty() {
+                    self.inline_status = Some("未检测到可翻译的文字".to_owned());
+                } else {
+                    self.inline_status = Some(format!(
+                        "✓ 原位翻译完成 ({} 行) · 可直接贴图/保存/对照原文",
+                        self.inline_lines.len()
+                    ));
+                }
+            }
+            InlineWorkerMsg::TranslateDone(Err(e)) => {
+                self.inline_mode = InlineMode::None;
+                self.inline_status = Some(format!("翻译失败: {e}"));
+            }
+        }
+        true
+    }
+
+    fn copy_inline_text(&mut self, copy_all: bool, translated: bool) {
+        if self.inline_lines.is_empty() {
+            return;
+        }
+        let any_selected = self.inline_lines.iter().any(|b| b.selected);
+        let use_all = copy_all || !any_selected;
+        let mut picked = Vec::new();
+        for b in &self.inline_lines {
+            if use_all || b.selected {
+                let txt = if translated {
+                    b.translated_text
+                        .as_deref()
+                        .unwrap_or(b.source_text.as_str())
+                } else {
+                    b.source_text.as_str()
+                };
+                if !txt.trim().is_empty() {
+                    picked.push(txt.trim());
+                }
+            }
+        }
+        if !picked.is_empty() {
+            let joined = picked.join("\n");
+            let _ = clipboard::copy_text(&joined);
+            self.inline_status = Some(format!(
+                "✓ 已复制 {} 行{}",
+                picked.len(),
+                if translated { "译文" } else { "文字" }
+            ));
         }
     }
 
@@ -515,7 +922,23 @@ impl OverlayState {
             }
         }
 
-        if let Ok(cropped) = base.crop(screen_sel) {
+        if let Ok(mut cropped) = base.crop(screen_sel) {
+            // If user is viewing WeChat-style in-place translation, burn translated text
+            // directly into the exported image so Copy / Save / Pin includes the translation!
+            if self.inline_mode == InlineMode::TranslateReady
+                && !self.inline_show_original
+                && !self.inline_lines.is_empty()
+                && matches!(
+                    action,
+                    OverlayAction::Copy | OverlayAction::Pin | OverlayAction::SavePng
+                )
+            {
+                if let Ok(rendered) =
+                    render_inline_translations_onto_image(&cropped, norm, &self.inline_lines)
+                {
+                    cropped = rendered;
+                }
+            }
             if let Ok(mut slot) = self.result_slot.lock() {
                 *slot = Some(OverlayResult {
                     action,
@@ -531,94 +954,323 @@ impl OverlayState {
     }
 
     fn toolbar_buttons(&self, sel: ScreenRect) -> Vec<ToolbarButton> {
+        let sep_w = self.sc(9);
         let row1: &[(ToolbarBtnId, &str, i32)] = &[
-            (ToolbarBtnId::Tool(ToolMode::Select), "选择", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::Rect), "矩形", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::RoundedRect), "圆角", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::Ellipse), "椭圆", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::Arrow), "箭头", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::CurvedArrow), "曲线", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::Freehand), "画笔", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::Highlight), "高亮", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::Spotlight), "聚光", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::Mosaic), "马赛克", self.sc(64)),
-            (ToolbarBtnId::Tool(ToolMode::GaussianBlur), "模糊", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::SolidRedact), "遮挡", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::Text), "文字", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::StepBadge), "序号", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::Ruler), "标尺", self.sc(50)),
-            (ToolbarBtnId::Tool(ToolMode::Laser), "激光", self.sc(50)),
+            (ToolbarBtnId::Tool(ToolMode::Rect), "矩形", self.sc(46)),
+            (ToolbarBtnId::Tool(ToolMode::Ellipse), "椭圆", self.sc(46)),
+            (ToolbarBtnId::Tool(ToolMode::Arrow), "箭头", self.sc(46)),
+            (ToolbarBtnId::Tool(ToolMode::Freehand), "画笔", self.sc(46)),
+            (ToolbarBtnId::Tool(ToolMode::Mosaic), "马赛克", self.sc(58)),
+            (ToolbarBtnId::Tool(ToolMode::GaussianBlur), "模糊", self.sc(46)),
+            (ToolbarBtnId::Tool(ToolMode::Text), "文字", self.sc(46)),
+            (ToolbarBtnId::Tool(ToolMode::StepBadge), "序号", self.sc(46)),
+            (ToolbarBtnId::MoreToolsToggle, "更多", self.sc(48)),
+            (ToolbarBtnId::Separator, "", sep_w),
+            (ToolbarBtnId::Undo, "撤销", self.sc(46)),
+            (ToolbarBtnId::Redo, "重做", self.sc(46)),
+            (ToolbarBtnId::Separator, "", sep_w),
+            (ToolbarBtnId::Ocr, "OCR", self.sc(46)),
+            (ToolbarBtnId::Translate, "翻译", self.sc(46)),
+            (ToolbarBtnId::ScrollCapture, "长截图", self.sc(58)),
+            (ToolbarBtnId::RecordGif, "录GIF", self.sc(54)),
+            (ToolbarBtnId::Pin, "贴图", self.sc(46)),
+            (ToolbarBtnId::Separator, "", sep_w),
+            (ToolbarBtnId::Save, "保存", self.sc(46)),
+            (ToolbarBtnId::Cancel, "×", self.sc(32)),
+            (ToolbarBtnId::Copy, "完成", self.sc(54)),
         ];
 
-        let swatch_w = self.sc(24);
-        let mut row2: Vec<(ToolbarBtnId, &str, i32)> = Vec::with_capacity(24);
-        for ci in 0..PALETTE_COLORS.len() {
-            row2.push((ToolbarBtnId::Color(ci), "", swatch_w));
+        // Row 2 is contextual: only shown when needed (keeps main bar sleek & uncluttered!)
+        let mut row2: Vec<(ToolbarBtnId, &str, i32)> = Vec::new();
+        if self.more_tools_open {
+            row2.extend_from_slice(&[
+                (ToolbarBtnId::Tool(ToolMode::Select), "选择", self.sc(46)),
+                (ToolbarBtnId::Tool(ToolMode::RoundedRect), "圆角", self.sc(46)),
+                (ToolbarBtnId::Tool(ToolMode::CurvedArrow), "曲线", self.sc(46)),
+                (ToolbarBtnId::Tool(ToolMode::Highlight), "高亮", self.sc(46)),
+                (ToolbarBtnId::Tool(ToolMode::Spotlight), "聚光", self.sc(46)),
+                (ToolbarBtnId::Tool(ToolMode::SolidRedact), "遮挡", self.sc(46)),
+                (ToolbarBtnId::Tool(ToolMode::Ruler), "标尺", self.sc(46)),
+                (ToolbarBtnId::Tool(ToolMode::Laser), "激光", self.sc(46)),
+                (ToolbarBtnId::MultiToggle, "多区", self.sc(46)),
+            ]);
+        } else if self.inline_mode == InlineMode::OcrReady {
+            row2.extend_from_slice(&[
+                (ToolbarBtnId::InlineCopySelected, "复制所选", self.sc(74)),
+                (ToolbarBtnId::InlineCopyAll, "复制全部", self.sc(74)),
+                (ToolbarBtnId::Translate, "原位翻译", self.sc(74)),
+                (ToolbarBtnId::InlineExit, "退出选字", self.sc(74)),
+            ]);
+        } else if self.inline_mode == InlineMode::TranslateReady {
+            let toggle_lbl = if self.inline_show_original {
+                "显示译文"
+            } else {
+                "对照原文"
+            };
+            row2.extend_from_slice(&[
+                (ToolbarBtnId::InlineToggleOriginal, toggle_lbl, self.sc(74)),
+                (ToolbarBtnId::InlineCopyAll, "复制译文", self.sc(74)),
+                (ToolbarBtnId::Pin, "贴图译文", self.sc(74)),
+                (ToolbarBtnId::InlineExit, "退出翻译", self.sc(74)),
+            ]);
+        } else if self.tool != ToolMode::Select || self.selected_ann.is_some() {
+            let swatch_w = self.sc(24);
+            for ci in 0..PALETTE_COLORS.len() {
+                row2.push((ToolbarBtnId::Color(ci), "", swatch_w));
+            }
+            row2.push((ToolbarBtnId::Separator, "", sep_w));
+            row2.push((ToolbarBtnId::Stroke(2), "细", self.sc(32)));
+            row2.push((ToolbarBtnId::Stroke(4), "中", self.sc(32)));
+            row2.push((ToolbarBtnId::Stroke(7), "粗", self.sc(32)));
+            if self.selected_ann.is_some() {
+                row2.push((ToolbarBtnId::Separator, "", sep_w));
+                row2.push((ToolbarBtnId::DeleteAnn, "删除", self.sc(48)));
+            }
         }
-        row2.push((ToolbarBtnId::Stroke(2), "细", self.sc(32)));
-        row2.push((ToolbarBtnId::Stroke(4), "中", self.sc(32)));
-        row2.push((ToolbarBtnId::Stroke(7), "粗", self.sc(32)));
-        row2.push((ToolbarBtnId::MultiToggle, "多区", self.sc(50)));
-        row2.push((ToolbarBtnId::Undo, "撤销", self.sc(50)));
-        row2.push((ToolbarBtnId::Redo, "重做", self.sc(50)));
-        row2.push((ToolbarBtnId::DeleteAnn, "删除", self.sc(50)));
-        row2.push((ToolbarBtnId::Pin, "贴图", self.sc(50)));
-        row2.push((ToolbarBtnId::Ocr, "OCR", self.sc(48)));
-        row2.push((ToolbarBtnId::Translate, "翻译", self.sc(50)));
-        row2.push((ToolbarBtnId::Save, "保存", self.sc(50)));
-        row2.push((ToolbarBtnId::Copy, "复制", self.sc(56)));
-        row2.push((ToolbarBtnId::Cancel, "×", self.sc(34)));
 
         let bar_h = self.sc(38);
-        let gap = self.sc(5);
+        let row_gap = self.sc(6);
+        let gap = self.sc(4);
         let pad_x = self.sc(8);
         let pad_y = self.sc(4);
-        let margin = self.sc(6);
+        let margin = self.sc(8);
         let max_w = self.captured.width as i32;
         let max_h = self.captured.height as i32;
-        let row1_w: i32 = row1.iter().map(|s| s.2 + gap).sum::<i32>() + pad_x * 2;
-        let row2_w: i32 = row2.iter().map(|s| s.2 + gap).sum::<i32>() + pad_x * 2;
-        let eff_w = row1_w.max(row2_w).min((max_w - margin * 2).max(120));
 
+        let row1_w: i32 = row1.iter().map(|s| s.2 + gap).sum::<i32>() + pad_x * 2;
+        let eff_w = row1_w.min((max_w - margin * 2).max(160));
         let mut x0 = (sel.right - eff_w).max(margin);
         if x0 + eff_w > max_w - margin {
             x0 = (max_w - eff_w - margin).max(margin);
         }
 
-        // Estimate wrapped height
-        let total_bar_h = bar_h * 2 + pad_y * 2;
+        let has_row2 = !row2.is_empty();
+        let total_bar_h = if has_row2 {
+            bar_h * 2 + row_gap + pad_y * 2
+        } else {
+            bar_h + pad_y * 2
+        };
         let mut y0 = sel.bottom + self.sc(10);
         if y0 + total_bar_h > max_h - margin {
             y0 = (sel.top - total_bar_h - self.sc(10)).max(margin);
         }
 
         let mut btns = Vec::with_capacity(row1.len() + row2.len());
+
+        // Layout Row 1
         let mut cy = y0;
-        for row_spec in [row1, row2.as_slice()] {
-            let mut cx = x0 + pad_x;
-            for &(id, label, w) in row_spec {
-                if cx + w + gap > x0 + eff_w && cx > x0 + pad_x {
-                    cx = x0 + pad_x;
+        let mut cx = x0 + pad_x;
+        for &(id, label, w) in row1 {
+            if cx + w + gap > x0 + eff_w && cx > x0 + pad_x {
+                cx = x0 + pad_x;
+                cy += bar_h;
+            }
+            let r_right = (cx + w).min(max_w - margin);
+            let r_bottom = (cy + bar_h - pad_y).min(max_h - margin);
+            let r_top = (cy + pad_y).min(r_bottom);
+            btns.push(ToolbarButton {
+                id,
+                label,
+                rect: RECT {
+                    left: cx,
+                    top: r_top,
+                    right: r_right,
+                    bottom: r_bottom,
+                },
+                row: 0,
+            });
+            cx += w + gap;
+        }
+
+        // Layout Row 2 (contextual sub-bar aligned with Row 1 left/right)
+        if has_row2 {
+            cy += bar_h + row_gap;
+            let r2_w: i32 = row2.iter().map(|s| s.2 + gap).sum::<i32>() + pad_x * 2;
+            let r2_eff = r2_w.min((max_w - margin * 2).max(120));
+            let mut r2_x0 = x0;
+            if r2_x0 + r2_eff > max_w - margin {
+                r2_x0 = (max_w - r2_eff - margin).max(margin);
+            }
+            let mut cx2 = r2_x0 + pad_x;
+            for &(id, label, w) in &row2 {
+                if cx2 + w + gap > r2_x0 + r2_eff && cx2 > r2_x0 + pad_x {
+                    cx2 = r2_x0 + pad_x;
                     cy += bar_h;
                 }
-                let r_right = (cx + w).min(max_w - margin);
+                let r_right = (cx2 + w).min(max_w - margin);
                 let r_bottom = (cy + bar_h - pad_y).min(max_h - margin);
                 let r_top = (cy + pad_y).min(r_bottom);
                 btns.push(ToolbarButton {
                     id,
                     label,
                     rect: RECT {
-                        left: cx,
+                        left: cx2,
                         top: r_top,
                         right: r_right,
                         bottom: r_bottom,
                     },
+                    row: 1,
                 });
-                cx += w + gap;
+                cx2 += w + gap;
             }
-            cy += bar_h;
         }
         btns
+    }
+}
+
+/// Burn WeChat-style in-place translation blocks directly into the cropped RGBA image
+/// so Pin / Save / Copy exports carry the translated overlay.
+fn render_inline_translations_onto_image(
+    cropped: &CapturedImage,
+    sel_local: ScreenRect,
+    blocks: &[InlineTextBlock],
+) -> Result<CapturedImage> {
+    let w = cropped.width as i32;
+    let h = cropped.height as i32;
+    let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        anyhow::bail!("CreateCompatibleDC failed");
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [Default::default(); 1],
+    };
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hbm = unsafe { CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }?;
+    if hbm.is_invalid() || bits.is_null() {
+        unsafe {
+            let _ = DeleteDC(dc);
+        }
+        anyhow::bail!("CreateDIBSection failed");
+    }
+    let byte_len = (w as usize) * (h as usize) * 4;
+    let prev = unsafe { SelectObject(dc, HGDIOBJ(hbm.0)) };
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
+        for (s, d) in cropped.rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+        draw_inline_translation_blocks(dc, blocks, -sel_local.left, -sel_local.top);
+        let _ = GdiFlush();
+        let src_bgra = std::slice::from_raw_parts(bits as *const u8, byte_len);
+        let mut out_rgba = vec![0u8; byte_len];
+        for (s, d) in src_bgra.chunks_exact(4).zip(out_rgba.chunks_exact_mut(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+        SelectObject(dc, prev);
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
+        let _ = DeleteDC(dc);
+        CapturedImage::new(
+            cropped.width,
+            cropped.height,
+            cropped.origin_x,
+            cropped.origin_y,
+            out_rgba,
+        )
+    }
+}
+
+unsafe fn draw_inline_translation_blocks(
+    hdc: HDC,
+    blocks: &[InlineTextBlock],
+    offset_x: i32,
+    offset_y: i32,
+) {
+    let no_pen = unsafe { CreatePen(PS_NULL, 0, COLORREF(0)) };
+    for b in blocks {
+        let Some(ref tr) = b.translated_text else {
+            continue;
+        };
+        if tr.trim().is_empty() {
+            continue;
+        }
+        let l = b.rect.left + offset_x - 2;
+        let t = b.rect.top + offset_y - 2;
+        let r = b.rect.right + offset_x + 2;
+        let bt = b.rect.bottom + offset_y + 2;
+        let bh = (bt - t).max(16);
+
+        let bg_col = COLORREF(
+            (b.bg_color[0] as u32) | ((b.bg_color[1] as u32) << 8) | ((b.bg_color[2] as u32) << 16),
+        );
+        let fg_col = COLORREF(
+            (b.fg_color[0] as u32) | ((b.fg_color[1] as u32) << 8) | ((b.fg_color[2] as u32) << 16),
+        );
+
+        unsafe {
+            let br = CreateSolidBrush(bg_col);
+            let pp = SelectObject(hdc, HGDIOBJ(no_pen.0));
+            let pb = SelectObject(hdc, HGDIOBJ(br.0));
+            let _ = RoundRect(hdc, l, t, r, bt, 6, 6);
+            SelectObject(hdc, pb);
+            SelectObject(hdc, pp);
+            let _ = DeleteObject(HGDIOBJ(br.0));
+
+            let font_px = ((bh as f32 * 0.72).round() as i32).clamp(13, 34);
+            let font = CreateFontW(
+                -font_px,
+                0,
+                0,
+                0,
+                500,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            let prev_f = if !font.is_invalid() {
+                SelectObject(hdc, HGDIOBJ(font.0))
+            } else {
+                HGDIOBJ::default()
+            };
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, fg_col);
+            let mut text_rc = RECT {
+                left: l + 3,
+                top: t + 1,
+                right: r - 3,
+                bottom: bt - 1,
+            };
+            let mut wide: Vec<u16> = tr.encode_utf16().collect();
+            let flags = if bh > font_px * 2 {
+                DT_LEFT | DT_WORDBREAK
+            } else {
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE
+            };
+            DrawTextW(hdc, &mut wide, &mut text_rc, flags);
+            if !prev_f.is_invalid() {
+                SelectObject(hdc, prev_f);
+            }
+            if !font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+        }
+    }
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(no_pen.0));
     }
 }
 
@@ -633,15 +1285,38 @@ pub fn measure_ruler(x1: i32, y1: i32, x2: i32, y2: i32) -> (i32, i32, f32) {
 /// Capture the virtual screen and open the interactive native selection overlay.
 /// Returns `Ok(None)` if cancelled (`Esc` / RightClick), or `Ok(Some(OverlayResult))`.
 pub fn run_selection_overlay(auto_snap_windows: bool) -> Result<Option<OverlayResult>> {
+    run_selection_overlay_with_callbacks(auto_snap_windows, OverlayCallbacks::default())
+}
+
+/// Capture the virtual screen and open the interactive native selection overlay with
+/// optional in-place OCR / translation callbacks (WeChat-style frozen overlay experience).
+pub fn run_selection_overlay_with_callbacks(
+    auto_snap_windows: bool,
+    callbacks: OverlayCallbacks,
+) -> Result<Option<OverlayResult>> {
     ensure_per_monitor_dpi_aware();
     let captured = capture_virtual_screen()?;
-    run_selection_overlay_with_capture(captured, auto_snap_windows)
+    run_selection_overlay_with_capture_and_callbacks(captured, auto_snap_windows, callbacks)
 }
 
 /// Open the interactive native selection overlay over a pre-captured `CapturedImage`.
 pub fn run_selection_overlay_with_capture(
     captured: CapturedImage,
     auto_snap_windows: bool,
+) -> Result<Option<OverlayResult>> {
+    run_selection_overlay_with_capture_and_callbacks(
+        captured,
+        auto_snap_windows,
+        OverlayCallbacks::default(),
+    )
+}
+
+/// Open the interactive native selection overlay over a pre-captured `CapturedImage`
+/// with optional in-place OCR / translation callbacks.
+pub fn run_selection_overlay_with_capture_and_callbacks(
+    captured: CapturedImage,
+    auto_snap_windows: bool,
+    callbacks: OverlayCallbacks,
 ) -> Result<Option<OverlayResult>> {
     ensure_per_monitor_dpi_aware();
     let snap_windows = if auto_snap_windows {
@@ -657,10 +1332,11 @@ pub fn run_selection_overlay_with_capture(
     let oh = captured.height as i32;
 
     let result_slot = Arc::new(Mutex::new(None));
-    let state = Box::new(OverlayState::new(
+    let state = Box::new(OverlayState::new_with_callbacks(
         captured,
         snap_windows,
         Arc::clone(&result_slot),
+        callbacks,
     ));
     let state_ptr = Box::into_raw(state);
 
@@ -1001,6 +1677,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
+            } else if wparam.0 == TIMER_INLINE_POLL
+                && let Some(state) = unsafe { get_overlay_state(hwnd) }
+                && state.poll_inline_worker(hwnd)
+            {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -1030,13 +1713,28 @@ unsafe extern "system" fn overlay_wnd_proc(
                             && pt.y >= btn.rect.top
                             && pt.y < btn.rect.bottom
                         {
+                            if btn.id == ToolbarBtnId::Separator {
+                                return LRESULT(0);
+                            }
                             state.commit_active_text();
                             match btn.id {
+                                ToolbarBtnId::Separator => return LRESULT(0),
                                 ToolbarBtnId::Tool(t) => {
                                     state.tool = if state.tool == t { ToolMode::Select } else { t };
+                                    state.more_tools_open = false;
                                     if state.tool != ToolMode::Select {
                                         state.selected_ann = None;
+                                        if state.inline_mode == InlineMode::OcrReady {
+                                            state.clear_inline_state();
+                                        }
                                     }
+                                    unsafe {
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                    return LRESULT(0);
+                                }
+                                ToolbarBtnId::MoreToolsToggle => {
+                                    state.more_tools_open = !state.more_tools_open;
                                     unsafe {
                                         let _ = InvalidateRect(hwnd, None, false);
                                     }
@@ -1099,8 +1797,28 @@ unsafe extern "system" fn overlay_wnd_proc(
                                     }
                                     return LRESULT(0);
                                 }
+                                ToolbarBtnId::ScrollCapture => {
+                                    if state.finalize_action(OverlayAction::ScrollCapture) {
+                                        unsafe {
+                                            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                                        }
+                                    }
+                                    return LRESULT(0);
+                                }
+                                ToolbarBtnId::RecordGif => {
+                                    if state.finalize_action(OverlayAction::RecordGif) {
+                                        unsafe {
+                                            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                                        }
+                                    }
+                                    return LRESULT(0);
+                                }
                                 ToolbarBtnId::Ocr => {
-                                    if state.finalize_action(OverlayAction::Ocr) {
+                                    if state.start_inline_ocr(hwnd) {
+                                        unsafe {
+                                            let _ = InvalidateRect(hwnd, None, false);
+                                        }
+                                    } else if state.finalize_action(OverlayAction::Ocr) {
                                         unsafe {
                                             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                                         }
@@ -1108,10 +1826,43 @@ unsafe extern "system" fn overlay_wnd_proc(
                                     return LRESULT(0);
                                 }
                                 ToolbarBtnId::Translate => {
-                                    if state.finalize_action(OverlayAction::Translate) {
+                                    if state.start_inline_translate(hwnd) {
+                                        unsafe {
+                                            let _ = InvalidateRect(hwnd, None, false);
+                                        }
+                                    } else if state.finalize_action(OverlayAction::Translate) {
                                         unsafe {
                                             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                                         }
+                                    }
+                                    return LRESULT(0);
+                                }
+                                ToolbarBtnId::InlineCopySelected => {
+                                    state.copy_inline_text(false, false);
+                                    unsafe {
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                    return LRESULT(0);
+                                }
+                                ToolbarBtnId::InlineCopyAll => {
+                                    let is_tr = state.inline_mode == InlineMode::TranslateReady;
+                                    state.copy_inline_text(true, is_tr);
+                                    unsafe {
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                    return LRESULT(0);
+                                }
+                                ToolbarBtnId::InlineToggleOriginal => {
+                                    state.inline_show_original = !state.inline_show_original;
+                                    unsafe {
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                    return LRESULT(0);
+                                }
+                                ToolbarBtnId::InlineExit => {
+                                    state.clear_inline_state();
+                                    unsafe {
+                                        let _ = InvalidateRect(hwnd, None, false);
                                     }
                                     return LRESULT(0);
                                 }
@@ -1174,8 +1925,22 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
 
                 if let Some(sel) = state.selection {
+                    // In-place OCR text selection mode: click a text block or drag marquee inside selection
+                    if state.inline_mode == InlineMode::OcrReady && sel.contains(pt.x, pt.y) {
+                        state.drag = DragState::SelectingText {
+                            start_x: pt.x,
+                            start_y: pt.y,
+                            cur_x: pt.x,
+                            cur_y: pt.y,
+                        };
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return LRESULT(0);
+                    }
                     // A4: Multi-Region mode (toggle or hold Ctrl outside selection)
                     if (state.multi_region_mode || ctrl_down) && !sel.contains(pt.x, pt.y) {
+                        state.clear_inline_state();
                         if sel.width() >= 2 && sel.height() >= 2 {
                             state.extra_selections.push(sel);
                         }
@@ -1244,9 +2009,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                         };
                     } else if let Some(handle) = hit_test_handles(sel, pt.x, pt.y) {
                         state.selected_ann = None;
+                        state.clear_inline_state();
                         state.drag = DragState::Resizing { handle, orig: sel };
                     } else if sel.contains(pt.x, pt.y) {
                         state.selected_ann = None;
+                        state.clear_inline_state();
                         state.drag = DragState::Moving {
                             offset_x: pt.x - sel.left,
                             offset_y: pt.y - sel.top,
@@ -1255,6 +2022,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         };
                     } else {
                         state.selected_ann = None;
+                        state.clear_inline_state();
                         state.selection = Some(ScreenRect::new(pt.x, pt.y, pt.x, pt.y));
                         state.drag = DragState::Selecting {
                             start_x: pt.x,
@@ -1283,7 +2051,22 @@ unsafe extern "system" fn overlay_wnd_proc(
 
                 match state.drag {
                     DragState::None => {
-                        if state.selection.is_none() {
+                        if let Some(sel) = state.selection {
+                            let mut next_hover = None;
+                            for btn in state.toolbar_buttons(sel) {
+                                if btn.id != ToolbarBtnId::Separator
+                                    && pt.x >= btn.rect.left
+                                    && pt.x < btn.rect.right
+                                    && pt.y >= btn.rect.top
+                                    && pt.y < btn.rect.bottom
+                                {
+                                    next_hover = Some(btn.id);
+                                    break;
+                                }
+                            }
+                            state.hovered_btn = next_hover;
+                        } else {
+                            state.hovered_btn = None;
                             let sx = pt.x + state.captured.origin_x;
                             let sy = pt.y + state.captured.origin_y;
                             state.hovered_window = find_window_at_in(&state.snap_windows, sx, sy)
@@ -1321,8 +2104,16 @@ unsafe extern "system" fn overlay_wnd_proc(
                         start_y,
                     } => {
                         if tool == ToolMode::Freehand {
-                            state.freehand_pts.push((pt.x, pt.y));
+                            let push_pt = match state.freehand_pts.last() {
+                                Some(&(lx, ly)) => (pt.x - lx).abs() + (pt.y - ly).abs() >= 2,
+                                None => true,
+                            };
+                            if push_pt {
+                                state.freehand_pts.push((pt.x, pt.y));
+                            }
                         }
+                        // Zero-lag live preview: DO NOT rebuild the 4K RGBA buffer on mousemove!
+                        // `paint_overlay` draws `state.preview_ann` directly via fast Win32 GDI (<0.1ms).
                         state.preview_ann = build_drag_annotation(
                             tool,
                             start_x,
@@ -1335,7 +2126,6 @@ unsafe extern "system" fn overlay_wnd_proc(
                             state.stroke_width,
                             state.rounded_radius,
                         );
-                        state.rebuild_annotated_surface();
                     }
                     DragState::MovingAnnotation {
                         idx,
@@ -1383,6 +2173,26 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                     DragState::LaserDrawing => {
                         state.laser_trail.push((pt.x, pt.y, Instant::now()));
+                    }
+                    DragState::SelectingText {
+                        start_x, start_y, ..
+                    } => {
+                        state.drag = DragState::SelectingText {
+                            start_x,
+                            start_y,
+                            cur_x: pt.x,
+                            cur_y: pt.y,
+                        };
+                        let m = ScreenRect::new(start_x, start_y, pt.x, pt.y).normalized();
+                        if m.width() >= 4 || m.height() >= 4 {
+                            for b in &mut state.inline_lines {
+                                let overlaps = b.rect.left < m.right
+                                    && b.rect.right > m.left
+                                    && b.rect.top < m.bottom
+                                    && b.rect.bottom > m.top;
+                                b.selected = overlaps;
+                            }
+                        }
                     }
                 }
                 unsafe {
@@ -1433,6 +2243,25 @@ unsafe extern "system" fn overlay_wnd_proc(
                         }
                         state.freehand_pts.clear();
                         state.rebuild_annotated_surface();
+                    }
+                    DragState::SelectingText { start_x, start_y, .. } => {
+                        let dx = (pt.x - start_x).abs();
+                        let dy = (pt.y - start_y).abs();
+                        if dx < 4 && dy < 4 {
+                            // Single click toggles the clicked text block
+                            for b in &mut state.inline_lines {
+                                if b.rect.contains(pt.x, pt.y) {
+                                    b.selected = !b.selected;
+                                    break;
+                                }
+                            }
+                        }
+                        let sel_cnt = state.inline_lines.iter().filter(|b| b.selected).count();
+                        if sel_cnt > 0 {
+                            state.inline_status = Some(format!(
+                                "已选中 {sel_cnt} 行 · 按 Ctrl+C 或点「复制所选」复制"
+                            ));
+                        }
                     }
                     _ => {}
                 }
@@ -1544,7 +2373,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                     return LRESULT(0);
                 }
                 if vk == b'O' as u16 {
-                    if state.finalize_action(OverlayAction::Ocr) {
+                    if state.start_inline_ocr(hwnd) {
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    } else if state.finalize_action(OverlayAction::Ocr) {
                         unsafe {
                             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
@@ -1552,7 +2385,33 @@ unsafe extern "system" fn overlay_wnd_proc(
                     return LRESULT(0);
                 }
                 if vk == b'T' as u16 {
-                    if state.finalize_action(OverlayAction::Translate) {
+                    if state.start_inline_translate(hwnd) {
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    } else if state.finalize_action(OverlayAction::Translate) {
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                if ctrl && vk == b'C' as u16 {
+                    if state.inline_mode == InlineMode::OcrReady {
+                        state.copy_inline_text(false, false);
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return LRESULT(0);
+                    }
+                    if state.inline_mode == InlineMode::TranslateReady {
+                        state.copy_inline_text(true, true);
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return LRESULT(0);
+                    }
+                    if state.finalize_action(OverlayAction::Copy) {
                         unsafe {
                             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
@@ -1630,6 +2489,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_CLOSE => {
             unsafe {
                 let _ = KillTimer(hwnd, TIMER_LASER_DECAY);
+                let _ = KillTimer(hwnd, TIMER_INLINE_POLL);
                 let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
@@ -1729,8 +2589,77 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                     SRCCOPY,
                 );
 
-                // Selection border
-                let pen: HPEN = CreatePen(PS_SOLID, 2, COLORREF(0x00FF901E));
+                // Zero-lag GDI live preview of the stroke/shape currently being dragged (<0.1ms!)
+                if let Some(ref preview) = state.preview_ann {
+                    draw_preview_annotation_gdi(back, preview);
+                }
+
+                // WeChat-style In-Place OCR selectable boxes OR In-Place Translation overlay
+                if state.inline_mode == InlineMode::OcrReady {
+                    let null_b = windows::Win32::Graphics::Gdi::GetStockObject(
+                        windows::Win32::Graphics::Gdi::NULL_BRUSH,
+                    );
+                    for blk in &state.inline_lines {
+                        let (pen_col, pen_w) = if blk.selected {
+                            (COLORREF(0x00F6823B), state.sc(2).max(2)) // Vibrant M3 Blue #3B82F6
+                        } else {
+                            (COLORREF(0x00FACC60), 1) // Soft sky outline
+                        };
+                        let p = CreatePen(PS_SOLID, pen_w, pen_col);
+                        let pp = SelectObject(back, HGDIOBJ(p.0));
+                        let pb = SelectObject(back, null_b);
+                        let _ = RoundRect(
+                            back,
+                            blk.rect.left - 1,
+                            blk.rect.top - 1,
+                            blk.rect.right + 1,
+                            blk.rect.bottom + 1,
+                            4,
+                            4,
+                        );
+                        SelectObject(back, pb);
+                        SelectObject(back, pp);
+                        let _ = DeleteObject(HGDIOBJ(p.0));
+
+                        if blk.selected {
+                            // Subtle corner selection dot indicator
+                            let dot = CreateSolidBrush(COLORREF(0x00F6823B));
+                            let dr = RECT {
+                                left: blk.rect.left - 3,
+                                top: blk.rect.top - 3,
+                                right: blk.rect.left + 4,
+                                bottom: blk.rect.top + 4,
+                            };
+                            FillRect(back, &dr, dot);
+                            let _ = DeleteObject(HGDIOBJ(dot.0));
+                        }
+                    }
+                    if let DragState::SelectingText {
+                        start_x,
+                        start_y,
+                        cur_x,
+                        cur_y,
+                    } = state.drag
+                    {
+                        let m = ScreenRect::new(start_x, start_y, cur_x, cur_y).normalized();
+                        let mp = CreatePen(PS_DASH, 1, COLORREF(0x00F6823B));
+                        let pp = SelectObject(back, HGDIOBJ(mp.0));
+                        let pb = SelectObject(back, null_b);
+                        let _ = windows::Win32::Graphics::Gdi::Rectangle(
+                            back, m.left, m.top, m.right, m.bottom,
+                        );
+                        SelectObject(back, pb);
+                        SelectObject(back, pp);
+                        let _ = DeleteObject(HGDIOBJ(mp.0));
+                    }
+                } else if state.inline_mode == InlineMode::TranslateReady
+                    && !state.inline_show_original
+                {
+                    draw_inline_translation_blocks(back, &state.inline_lines, 0, 0);
+                }
+
+                // Selection border (refined M3 bright blue #3B82F6)
+                let pen: HPEN = CreatePen(PS_SOLID, 2, COLORREF(0x00F6823B));
                 let prev_pen = SelectObject(back, HGDIOBJ(pen.0));
                 let null_brush = windows::Win32::Graphics::Gdi::GetStockObject(
                     windows::Win32::Graphics::Gdi::NULL_BRUSH,
@@ -1799,8 +2728,12 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                 }
 
                 if state.selection.is_some() {
+                    // Refined circular white-filled handles with crisp M3 blue border
                     let h_half = state.sc(5);
-                    let hbrush = CreateSolidBrush(COLORREF(0x00FF901E));
+                    let h_fill = CreateSolidBrush(COLORREF(0x00FFFFFF));
+                    let h_pen = CreatePen(PS_SOLID, state.sc(2).max(2), COLORREF(0x00F6823B));
+                    let prev_hp = SelectObject(back, HGDIOBJ(h_pen.0));
+                    let prev_hb = SelectObject(back, HGDIOBJ(h_fill.0));
                     let mx = (norm.left + norm.right) / 2;
                     let my = (norm.top + norm.bottom) / 2;
                     for (hx, hy) in [
@@ -1813,30 +2746,33 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                         (norm.left, norm.bottom),
                         (norm.left, my),
                     ] {
-                        let hr = RECT {
-                            left: hx - h_half,
-                            top: hy - h_half,
-                            right: hx + h_half,
-                            bottom: hy + h_half,
-                        };
-                        FillRect(back, &hr, hbrush);
+                        let _ = Ellipse(
+                            back,
+                            hx - h_half,
+                            hy - h_half,
+                            hx + h_half,
+                            hy + h_half,
+                        );
                     }
-                    let _ = DeleteObject(HGDIOBJ(hbrush.0));
+                    SelectObject(back, prev_hb);
+                    SelectObject(back, prev_hp);
+                    let _ = DeleteObject(HGDIOBJ(h_fill.0));
+                    let _ = DeleteObject(HGDIOBJ(h_pen.0));
 
-                    // Dimension badge
+                    // Dimension badge + optional in-place status pill
                     let dim_text = if state.extra_selections.is_empty() {
-                        format!("{} x {}", norm.width(), norm.height())
+                        format!("{} × {}", norm.width(), norm.height())
                     } else {
                         format!(
-                            "{} x {} (+{})",
+                            "{} × {} (+{})",
                             norm.width(),
                             norm.height(),
                             state.extra_selections.len()
                         )
                     };
-                    let badge_h = state.sc(26);
-                    let badge_w = state.sc(150);
-                    let badge_y = (norm.top - badge_h - state.sc(6)).max(state.sc(4));
+                    let badge_h = state.sc(28);
+                    let badge_w = state.sc(128);
+                    let badge_y = (norm.top - badge_h - state.sc(8)).max(state.sc(6));
                     let badge_rc = RECT {
                         left: norm.left,
                         top: badge_y,
@@ -1844,10 +2780,11 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                         bottom: badge_y + badge_h,
                     };
                     let no_pen = CreatePen(PS_NULL, 0, COLORREF(0));
-                    let bg = CreateSolidBrush(COLORREF(0x0028201B)); // M3 Dark Surface #1B2028
-                    let prev_pen = SelectObject(back, HGDIOBJ(no_pen.0));
+                    let pill_border = CreatePen(PS_SOLID, 1, COLORREF(0x00524138));
+                    let bg = CreateSolidBrush(COLORREF(0x002B221E)); // Sleek dark slate #1E222B
+                    let prev_pen = SelectObject(back, HGDIOBJ(pill_border.0));
                     let prev_br = SelectObject(back, HGDIOBJ(bg.0));
-                    let badge_r = state.sc(8);
+                    let badge_r = state.sc(10);
                     let _ = RoundRect(
                         back,
                         badge_rc.left,
@@ -1860,22 +2797,77 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                     SelectObject(back, prev_br);
                     SelectObject(back, prev_pen);
                     let _ = DeleteObject(HGDIOBJ(bg.0));
-                    draw_label(back, gdi.font, &badge_rc, &dim_text, COLORREF(0x00FFFFFF));
+                    draw_label(back, gdi.font, &badge_rc, &dim_text, COLORREF(0x00F1F5F9));
 
-                    // M3 Dark Tonal Floating Toolbar (B1)
+                    if let Some(ref status) = state.inline_status {
+                        let st_w = ((status.chars().count() as i32) * state.sc(13) + state.sc(28))
+                            .clamp(state.sc(130), (w - badge_rc.right - state.sc(16)).max(state.sc(130)));
+                        let st_l = (badge_rc.right + state.sc(8)).min((w - st_w - state.sc(6)).max(4));
+                        let st_rc = RECT {
+                            left: st_l,
+                            top: badge_y,
+                            right: (st_l + st_w).min(w - state.sc(4)),
+                            bottom: badge_y + badge_h,
+                        };
+                        let st_bg = CreateSolidBrush(COLORREF(0x004A2A17)); // Deep M3 tonal blue
+                        let pp = SelectObject(back, HGDIOBJ(pill_border.0));
+                        let pb = SelectObject(back, HGDIOBJ(st_bg.0));
+                        let _ = RoundRect(
+                            back,
+                            st_rc.left,
+                            st_rc.top,
+                            st_rc.right,
+                            st_rc.bottom,
+                            badge_r,
+                            badge_r,
+                        );
+                        SelectObject(back, pb);
+                        SelectObject(back, pp);
+                        let _ = DeleteObject(HGDIOBJ(st_bg.0));
+                        draw_label(back, gdi.font, &st_rc, status, COLORREF(0x00FFFFFF));
+                    }
+                    let _ = DeleteObject(HGDIOBJ(pill_border.0));
+
+                    // Modern Sleek Two-Tier Floating Toolbar (M3 Dark Slate)
                     let btns = state.toolbar_buttons(norm);
                     let btn_r = state.sc(8);
-                    let sw_r = state.sc(6);
-                    if !btns.is_empty() {
-                        let min_l = btns.iter().map(|b| b.rect.left).min().unwrap();
-                        let min_t = btns.iter().map(|b| b.rect.top).min().unwrap();
-                        let max_r = btns.iter().map(|b| b.rect.right).max().unwrap();
-                        let max_b = btns.iter().map(|b| b.rect.bottom).max().unwrap();
-                        let pad_x = state.sc(8);
-                        let pad_y = state.sc(6);
-                        let bar_r = state.sc(14);
-                        let bar_bg = CreateSolidBrush(COLORREF(0x0028201B)); // #1B2028
-                        let bar_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0052463D));
+                    let pad_x = state.sc(8);
+                    let pad_y = state.sc(5);
+                    let bar_r = state.sc(12);
+
+                    // Draw separate sleek floating card containers for Row 0 (main bar) and Row 1 (contextual bar)
+                    for target_row in [0u8, 1u8] {
+                        let row_btns: Vec<&ToolbarButton> =
+                            btns.iter().filter(|b| b.row == target_row).collect();
+                        if row_btns.is_empty() {
+                            continue;
+                        }
+                        let min_l = row_btns.iter().map(|b| b.rect.left).min().unwrap();
+                        let min_t = row_btns.iter().map(|b| b.rect.top).min().unwrap();
+                        let max_r = row_btns.iter().map(|b| b.rect.right).max().unwrap();
+                        let max_b = row_btns.iter().map(|b| b.rect.bottom).max().unwrap();
+
+                        // Subtle dark drop shadow
+                        let sh_off = state.sc(2);
+                        let sh_br = CreateSolidBrush(COLORREF(0x00100D0B));
+                        let pp = SelectObject(back, HGDIOBJ(no_pen.0));
+                        let pb = SelectObject(back, HGDIOBJ(sh_br.0));
+                        let _ = RoundRect(
+                            back,
+                            min_l - pad_x + sh_off,
+                            min_t - pad_y + sh_off,
+                            max_r + pad_x + sh_off,
+                            max_b + pad_y + sh_off,
+                            bar_r,
+                            bar_r,
+                        );
+                        SelectObject(back, pb);
+                        SelectObject(back, pp);
+                        let _ = DeleteObject(HGDIOBJ(sh_br.0));
+
+                        // Main card body (#1E222B with crisp #384152 1px border)
+                        let bar_bg = CreateSolidBrush(COLORREF(0x002B221E));
+                        let bar_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00524138));
                         let pp = SelectObject(back, HGDIOBJ(bar_pen.0));
                         let pb = SelectObject(back, HGDIOBJ(bar_bg.0));
                         let _ = RoundRect(
@@ -1892,37 +2884,45 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                         let _ = DeleteObject(HGDIOBJ(bar_bg.0));
                         let _ = DeleteObject(HGDIOBJ(bar_pen.0));
                     }
+
                     for btn in &btns {
                         match btn.id {
+                            ToolbarBtnId::Separator => {
+                                let sx = (btn.rect.left + btn.rect.right) / 2;
+                                let sp = CreatePen(PS_SOLID, 1, COLORREF(0x00524138));
+                                let pp = SelectObject(back, HGDIOBJ(sp.0));
+                                let _ = MoveToEx(back, sx, btn.rect.top + state.sc(4), None);
+                                let _ = LineTo(back, sx, btn.rect.bottom - state.sc(4));
+                                SelectObject(back, pp);
+                                let _ = DeleteObject(HGDIOBJ(sp.0));
+                            }
                             ToolbarBtnId::Color(ci) => {
                                 let c = PALETTE_COLORS[ci];
                                 let sw_brush = CreateSolidBrush(rgba_to_colorref(c));
+                                let cx = (btn.rect.left + btn.rect.right) / 2;
+                                let cy = (btn.rect.top + btn.rect.bottom) / 2;
+                                let rad = ((btn.rect.right - btn.rect.left)
+                                    .min(btn.rect.bottom - btn.rect.top)
+                                    / 2)
+                                .saturating_sub(state.sc(2))
+                                .max(4);
                                 let pp = SelectObject(back, HGDIOBJ(no_pen.0));
                                 let pb = SelectObject(back, HGDIOBJ(sw_brush.0));
-                                let _ = RoundRect(
-                                    back,
-                                    btn.rect.left,
-                                    btn.rect.top,
-                                    btn.rect.right,
-                                    btn.rect.bottom,
-                                    sw_r,
-                                    sw_r,
-                                );
+                                let _ = Ellipse(back, cx - rad, cy - rad, cx + rad, cy + rad);
                                 SelectObject(back, pb);
                                 SelectObject(back, pp);
                                 let _ = DeleteObject(HGDIOBJ(sw_brush.0));
                                 if ci == state.active_color_idx {
-                                    let pen = CreatePen(PS_SOLID, state.sc(2), COLORREF(0x00FFFFFF));
+                                    let pen =
+                                        CreatePen(PS_SOLID, state.sc(2).max(2), COLORREF(0x00FFFFFF));
                                     let pp = SelectObject(back, HGDIOBJ(pen.0));
                                     let pb = SelectObject(back, null_brush);
-                                    let _ = RoundRect(
+                                    let _ = Ellipse(
                                         back,
-                                        btn.rect.left,
-                                        btn.rect.top,
-                                        btn.rect.right,
-                                        btn.rect.bottom,
-                                        sw_r,
-                                        sw_r,
+                                        cx - rad - 2,
+                                        cy - rad - 2,
+                                        cx + rad + 2,
+                                        cy + rad + 2,
                                     );
                                     SelectObject(back, pb);
                                     SelectObject(back, pp);
@@ -1930,35 +2930,68 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
                                 }
                             }
                             _ => {
+                                let hovered = state.hovered_btn == Some(btn.id);
                                 let active = matches!(btn.id, ToolbarBtnId::Tool(t) if t == state.tool)
                                     || matches!(btn.id, ToolbarBtnId::Stroke(s) if s == state.stroke_width)
-                                    || (btn.id == ToolbarBtnId::MultiToggle && state.multi_region_mode);
-                                let btn_col = if active {
-                                    COLORREF(0x00D0570B) // M3 Primary Blue #0B57D0
+                                    || (btn.id == ToolbarBtnId::MultiToggle && state.multi_region_mode)
+                                    || (btn.id == ToolbarBtnId::MoreToolsToggle && state.more_tools_open)
+                                    || (btn.id == ToolbarBtnId::Ocr
+                                        && matches!(
+                                            state.inline_mode,
+                                            InlineMode::OcrLoading | InlineMode::OcrReady
+                                        ))
+                                    || (btn.id == ToolbarBtnId::Translate
+                                        && matches!(
+                                            state.inline_mode,
+                                            InlineMode::TranslateLoading | InlineMode::TranslateReady
+                                        ));
+
+                                let (btn_col_opt, txt_col) = if active {
+                                    (Some(COLORREF(0x00EB6325)), COLORREF(0x00FFFFFF)) // M3 Primary Blue #2563EB
                                 } else if matches!(btn.id, ToolbarBtnId::Copy) {
-                                    COLORREF(0x002E6C14) // M3 Success Green #146C2E
+                                    (
+                                        Some(if hovered {
+                                            COLORREF(0x005EC522)
+                                        } else {
+                                            COLORREF(0x004AA316) // Emerald Green #16A34A
+                                        }),
+                                        COLORREF(0x00FFFFFF),
+                                    )
                                 } else if matches!(btn.id, ToolbarBtnId::Cancel) {
-                                    COLORREF(0x001E26B3) // M3 Error Red #B3261E
+                                    (
+                                        Some(if hovered {
+                                            COLORREF(0x004444EF)
+                                        } else {
+                                            COLORREF(0x002626DC) // Crisp Red #DC2626
+                                        }),
+                                        COLORREF(0x00FFFFFF),
+                                    )
+                                } else if hovered {
+                                    (Some(COLORREF(0x004B3B33)), COLORREF(0x00FFFFFF)) // Soft Slate Hover #333B4B
                                 } else {
-                                    COLORREF(0x003D322B) // M3 Dark Surface Container
+                                    // Clean borderless toolbar item (sleek, modern, non-blocky!)
+                                    (None, COLORREF(0x00E8E2DC))
                                 };
-                                let b_brush = CreateSolidBrush(btn_col);
+
                                 let mut brc = btn.rect;
-                                let pp = SelectObject(back, HGDIOBJ(no_pen.0));
-                                let pb = SelectObject(back, HGDIOBJ(b_brush.0));
-                                let _ = RoundRect(
-                                    back,
-                                    brc.left,
-                                    brc.top,
-                                    brc.right,
-                                    brc.bottom,
-                                    btn_r,
-                                    btn_r,
-                                );
-                                SelectObject(back, pb);
-                                SelectObject(back, pp);
-                                let _ = DeleteObject(HGDIOBJ(b_brush.0));
-                                draw_label(back, gdi.font, &mut brc, btn.label, COLORREF(0x00FFFFFF));
+                                if let Some(btn_col) = btn_col_opt {
+                                    let b_brush = CreateSolidBrush(btn_col);
+                                    let pp = SelectObject(back, HGDIOBJ(no_pen.0));
+                                    let pb = SelectObject(back, HGDIOBJ(b_brush.0));
+                                    let _ = RoundRect(
+                                        back,
+                                        brc.left,
+                                        brc.top,
+                                        brc.right,
+                                        brc.bottom,
+                                        btn_r,
+                                        btn_r,
+                                    );
+                                    SelectObject(back, pb);
+                                    SelectObject(back, pp);
+                                    let _ = DeleteObject(HGDIOBJ(b_brush.0));
+                                }
+                                draw_label(back, gdi.font, &mut brc, btn.label, txt_col);
                             }
                         }
                     }
@@ -2018,17 +3051,206 @@ fn paint_overlay(hdc: HDC, state: &OverlayState) {
             }
         }
 
-        // 3. 4x pixel magnifier near cursor when hovering or selecting/resizing
+        // 3. 4x pixel magnifier near cursor when hovering/selecting (hidden while hovering toolbar or in-place OCR/translate)
         if matches!(
             state.drag,
             DragState::None | DragState::Selecting { .. } | DragState::Resizing { .. }
         ) && state.active_text_input.is_none()
+            && state.hovered_btn.is_none()
+            && state.inline_mode == InlineMode::None
+            && state.tool == ToolMode::Select
         {
             draw_magnifier(back, gdi, state, w, h);
         }
 
         // 4. Present back buffer
         let _ = BitBlt(hdc, 0, 0, w, h, back, 0, 0, SRCCOPY);
+    }
+}
+
+/// Zero-lag native Win32 GDI live preview of an annotation currently being dragged (<0.1 ms).
+unsafe fn draw_preview_annotation_gdi(hdc: HDC, ann: &Annotation) {
+    let null_brush = unsafe {
+        windows::Win32::Graphics::Gdi::GetStockObject(
+            windows::Win32::Graphics::Gdi::NULL_BRUSH,
+        )
+    };
+    match ann {
+        Annotation::Rect {
+            x,
+            y,
+            w,
+            h,
+            stroke_width,
+            color,
+        } => unsafe {
+            let pen = CreatePen(PS_SOLID, (*stroke_width).max(1) as i32, rgba_to_colorref(*color));
+            let pp = SelectObject(hdc, HGDIOBJ(pen.0));
+            let pb = SelectObject(hdc, null_brush);
+            let _ = windows::Win32::Graphics::Gdi::Rectangle(hdc, *x, *y, *x + *w, *y + *h);
+            SelectObject(hdc, pb);
+            SelectObject(hdc, pp);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        },
+        Annotation::RoundedRect {
+            x,
+            y,
+            w,
+            h,
+            radius,
+            stroke_width,
+            color,
+        } => unsafe {
+            let pen = CreatePen(PS_SOLID, (*stroke_width).max(1) as i32, rgba_to_colorref(*color));
+            let pp = SelectObject(hdc, HGDIOBJ(pen.0));
+            let pb = SelectObject(hdc, null_brush);
+            let r = (*radius as i32 * 2).max(4);
+            let _ = RoundRect(hdc, *x, *y, *x + *w, *y + *h, r, r);
+            SelectObject(hdc, pb);
+            SelectObject(hdc, pp);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        },
+        Annotation::Ellipse {
+            cx,
+            cy,
+            rx,
+            ry,
+            stroke_width,
+            color,
+        } => unsafe {
+            let pen = CreatePen(PS_SOLID, (*stroke_width).max(1) as i32, rgba_to_colorref(*color));
+            let pp = SelectObject(hdc, HGDIOBJ(pen.0));
+            let pb = SelectObject(hdc, null_brush);
+            let _ = Ellipse(hdc, cx - rx, cy - ry, cx + rx, cy + ry);
+            SelectObject(hdc, pb);
+            SelectObject(hdc, pp);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        },
+        Annotation::Arrow {
+            x1,
+            y1,
+            x2,
+            y2,
+            stroke_width,
+            color,
+        } => unsafe {
+            let col = rgba_to_colorref(*color);
+            let sw = (*stroke_width).max(1) as i32;
+            let pen = CreatePen(PS_SOLID, sw, col);
+            let pp = SelectObject(hdc, HGDIOBJ(pen.0));
+            let _ = MoveToEx(hdc, *x1, *y1, None);
+            let _ = LineTo(hdc, *x2, *y2);
+            let dx = (*x2 - *x1) as f32;
+            let dy = (*y2 - *y1) as f32;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 4.0 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let head = (sw as f32 * 4.2).clamp(12.0, 28.0);
+                let wing = head * 0.48;
+                let bx = *x2 as f32 - ux * head;
+                let by = *y2 as f32 - uy * head;
+                let pts = [
+                    POINT { x: *x2, y: *y2 },
+                    POINT {
+                        x: (bx - uy * wing).round() as i32,
+                        y: (by + ux * wing).round() as i32,
+                    },
+                    POINT {
+                        x: (bx + uy * wing).round() as i32,
+                        y: (by - ux * wing).round() as i32,
+                    },
+                ];
+                let br = CreateSolidBrush(col);
+                let pb = SelectObject(hdc, HGDIOBJ(br.0));
+                let _ = Polygon(hdc, &pts);
+                SelectObject(hdc, pb);
+                let _ = DeleteObject(HGDIOBJ(br.0));
+            }
+            SelectObject(hdc, pp);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        },
+        Annotation::CurvedArrow {
+            x1,
+            y1,
+            cx,
+            cy,
+            x2,
+            y2,
+            stroke_width,
+            color,
+        } => unsafe {
+            let col = rgba_to_colorref(*color);
+            let sw = (*stroke_width).max(1) as i32;
+            let pen = CreatePen(PS_SOLID, sw, col);
+            let pp = SelectObject(hdc, HGDIOBJ(pen.0));
+            let mut pts = Vec::with_capacity(25);
+            for i in 0..=24 {
+                let t = i as f32 / 24.0;
+                let inv = 1.0 - t;
+                let px = inv * inv * (*x1 as f32) + 2.0 * inv * t * (*cx as f32) + t * t * (*x2 as f32);
+                let py = inv * inv * (*y1 as f32) + 2.0 * inv * t * (*cy as f32) + t * t * (*y2 as f32);
+                pts.push(POINT {
+                    x: px.round() as i32,
+                    y: py.round() as i32,
+                });
+            }
+            let _ = Polyline(hdc, &pts);
+            SelectObject(hdc, pp);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        },
+        Annotation::Freehand {
+            points,
+            stroke_width,
+            color,
+        } => {
+            if points.len() >= 2 {
+                let pts: Vec<POINT> = points.iter().map(|&(x, y)| POINT { x, y }).collect();
+                unsafe {
+                    let pen = CreatePen(
+                        PS_SOLID,
+                        (*stroke_width).max(1) as i32,
+                        rgba_to_colorref(*color),
+                    );
+                    let pp = SelectObject(hdc, HGDIOBJ(pen.0));
+                    let _ = Polyline(hdc, &pts);
+                    SelectObject(hdc, pp);
+                    let _ = DeleteObject(HGDIOBJ(pen.0));
+                }
+            }
+        }
+        Annotation::SolidRedact { x, y, w, h, color } => unsafe {
+            let br = CreateSolidBrush(rgba_to_colorref(*color));
+            let rc = RECT {
+                left: *x,
+                top: *y,
+                right: *x + *w,
+                bottom: *y + *h,
+            };
+            FillRect(hdc, &rc, br);
+            let _ = DeleteObject(HGDIOBJ(br.0));
+        },
+        Annotation::Highlight { x, y, w, h, color } => unsafe {
+            let pen = CreatePen(PS_SOLID, 2, rgba_to_colorref(*color));
+            let pp = SelectObject(hdc, HGDIOBJ(pen.0));
+            let pb = SelectObject(hdc, null_brush);
+            let _ = windows::Win32::Graphics::Gdi::Rectangle(hdc, *x, *y, *x + *w, *y + *h);
+            SelectObject(hdc, pb);
+            SelectObject(hdc, pp);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        },
+        Annotation::Mosaic { x, y, w, h, .. }
+        | Annotation::GaussianBlur { x, y, w, h, .. }
+        | Annotation::Spotlight { x, y, w, h, .. } => unsafe {
+            let pen = CreatePen(PS_DASH, 1, COLORREF(0x00F6823B));
+            let pp = SelectObject(hdc, HGDIOBJ(pen.0));
+            let pb = SelectObject(hdc, null_brush);
+            let _ = windows::Win32::Graphics::Gdi::Rectangle(hdc, *x, *y, *x + *w, *y + *h);
+            SelectObject(hdc, pb);
+            SelectObject(hdc, pp);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        },
+        _ => {}
     }
 }
 
@@ -2218,13 +3440,16 @@ mod tests {
         assert_eq!((rw, rh), (3, 4));
         assert!((dist - 5.0).abs() < 1e-4);
 
-        // B1 Toolbar buttons (tools + palette + strokes + actions) stay inside image bounds
+        // B1 Toolbar buttons (sleek Row 0 main bar, plus Row 1 contextual sub-bar when tool active)
         let btns = st.toolbar_buttons(resized);
-        assert!(btns.len() >= 30);
+        assert!(btns.len() >= 18);
         for b in &btns {
             assert!(b.rect.left >= 0 && b.rect.right <= 640);
             assert!(b.rect.top >= 0 && b.rect.bottom <= 360);
         }
+        st.tool = ToolMode::Freehand;
+        let btns_with_palette = st.toolbar_buttons(resized);
+        assert!(btns_with_palette.len() > btns.len());
         assert!(st.finalize_action(OverlayAction::Cancel));
         assert!(slot.lock().unwrap().is_none());
     }

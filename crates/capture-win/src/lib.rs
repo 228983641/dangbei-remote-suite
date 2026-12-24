@@ -27,8 +27,9 @@ pub use gif_recorder::{
     encode_rgba_frames_to_gif, run_region_gif_recorder, save_rgba_frames_to_gif,
 };
 pub use overlay::{
-    OverlayAction, OverlayResult, PALETTE_COLORS, ToolMode, measure_ruler,
-    run_selection_overlay, run_selection_overlay_with_capture,
+    OverlayAction, OverlayCallbacks, OverlayResult, OverlayTextLine, PALETTE_COLORS, ToolMode,
+    measure_ruler, run_selection_overlay, run_selection_overlay_with_callbacks,
+    run_selection_overlay_with_capture, run_selection_overlay_with_capture_and_callbacks,
 };
 pub use pin_window::{
     PinAnnotateTool, PinCallbacks, PinHandle, nudge_delta_for_key, opacity_for_digit_key,
