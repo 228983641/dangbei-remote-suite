@@ -1,108 +1,181 @@
-# 当贝无线麦与截图套件 (`dangbei-remote-suite`)
+<div align="center">
 
-纯 Rust 原生 Windows x64（`x86_64-pc-windows-msvc`）桌面套件：**零 Python、零 FFmpeg、零 WebView2**。将当贝蓝牙语音遥控器变成免驱无线语音输入麦克风 + 14 键 AI 编程/效率快捷键控制器，并内置原生 DXGI/GDI 区域截图、标注、置顶贴图、离线 PP-OCRv4/WinRT 文字识别与多引擎翻译工作台。
+<img src="assets/app.png" alt="Dangbei Remote Suite" width="88" />
+
+# 当贝无线麦与截图套件 · Dangbei Remote Suite
+
+**纯 Rust 原生 Windows x64 二合一桌面效率套件**  
+把当贝蓝牙语音遥控器变成 **超低延迟无线麦 + 14 键 AI 效率控制器 + 双机跨屏语音输入神器**，  
+并内置 **免登录微信/QQ 的极速截图、原位 OCR、原位覆盖翻译、置顶贴图、长截图与纯 Rust 录 GIF**。
+
+<p>
+  <a href="https://github.com/228983641/dangbei-remote-suite/releases/latest">
+    <img src="https://img.shields.io/github/v/release/228983641/dangbei-remote-suite?style=flat-square&color=0B57D0&label=Release" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Language-100%25%20Pure%20Rust-DEA584?style=flat-square" alt="Pure Rust" />
+  <img src="https://img.shields.io/badge/Idle%20RAM-~15%20MB-16A34A?style=flat-square" alt="Idle RAM" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License" />
+  </a>
+</p>
+
+**零 Python · 零 FFmpeg · 零常驻 WebView2 · 后台常驻仅 ~15 MB · Material Design 3 原生界面**
+
+[立即下载最新版 (Releases)](https://github.com/228983641/dangbei-remote-suite/releases/latest) · [界面预览](#-界面预览) · [双机无缝语音](#-双机无缝跨屏语音配合-oink-键鼠共享) · [快速上手](#-快速上手) · [赞赏支持](#-%E8%B5%9E%E8%B5%8F%E4%B8%8E%E6%94%AF%E6%8C%81)
+
+</div>
 
 ---
 
-## 核心特性
+## ✨ 为什么做这个项目？
 
-1. **蓝牙无线麦克风桥接 (`HbgDecoder` + WASAPI)**
-   - 直接订阅 Windows `Microsoft-Windows-BTH-BTHPORT` ETW 实时蓝牙流（40 ms 主动刷新），还原 `3×20B` 加密语音帧与固定点 SBC（16 kHz mono, 128 samples/frame），通过 WASAPI 推送至 VB-Cable `CABLE Input`。
-   - 内置 **7 种语音输入法热键预设**：微信输入法 (`WeType` `lalt+z`)、豆包 (`ralt`)、搜狗 (`rctrl`)、讯飞 (`f6`)、Windows 系统语音听写 (`lwin+h`)、纯无线麦克风模式、自定义热键。
-   - 非阻塞 `WH_KEYBOARD_LL` 钩子自动拦截 `F5`、`F6`、`F7` 与 `AC Home`/`AC Back`（配合 `HKCU\...\AppKey\7`），避免浏览器误刷新或弹出主页。
-
-2. **14 键遥控器自定义与交互学习**
-   - 支持单击、双击（260 ms）、长按（550 ms）三态触发，涵盖 32 个动作（发送消息、原生 Win32 零延迟窗口切换、全屏纯黑模拟息屏、硬件息屏、区域截图、截图 OCR、截图翻译、置顶贴图等）。
-   - 设置界面提供 1:1 可点击遥控器图示与「学习 / 校准硬件键码」模式。
-
-3. **原生极速截图、标注与置顶贴图 (`capture-win`)**
-   - 多显示器 DXGI Desktop Duplication 拼接（支持负坐标与混合 DPI `PerMonitorV2`）+ 静态画面超时自动回退 GDI `BitBlt`，截图后立即释放 D3D11/DXGI GPU 资源。
-   - DWM 窗口自动吸附、4 倍像素放大镜与 RGB/HEX 取色（`C` 复制 HEX）、矩形/椭圆/箭头/画笔/高亮/马赛克/步骤序号标注及撤销重做。
-   - 浮动置顶贴图（`Pin`）：滚轮缩放（`0.25x..4.0x`）、`Ctrl+滚轮` 透明度调节（`20%..100%`）、`Ctrl+C` 复制、`Esc`/双击关闭。
-
-4. **离线 OCR 与多后端翻译 (`ocr-engine` + `translator`)**
-   - 支持 RapidOCR PP-OCRv4（`ort` `load-dynamic` 加载 ONNX Runtime `v1.22.0`，提供 HuggingFace / ModelScope 一键下载与 SHA-256 校验）以及 Windows 内置 `WinRT OCR` 免下载兜底。
-   - 翻译路由默认 `auto`：150 ms 极速探测本地 Magpie (`127.0.0.1:3425`) -> OpenAI 兼容 LLM -> 免费免密接口（MyMemory / Google GTX）。
+1. **彻底解放当贝蓝牙语音遥控器（Realtek `HBG RC` / `VID 0x1D5A, PID 0xC081`）**：
+   - 当贝遥控器不走通用 ATVV 协议，而是把 60 字节加密语音藏在标准 HID 服务 `0x1812` 内，Windows 原生驱动会静默丢弃。
+   - 本项目通过 **权限隔离的极轻 `SYSTEM` ETW 监听进程（`< 5 MB`）** 在驱动丢弃前毫秒级截取完整 60B 语音帧，纯 Rust 实时解密 `DecryptionSBC2` + 定点 SBC 解码为 16 kHz PCM，经 WASAPI 推送至 VB-Cable 虚拟麦克风，无缝驱动微信输入法、豆包、搜狗、讯飞与 `Win+H`。
+2. **一台遥控器无缝控制两台电脑语音输入（v2.3.0 新增）**：
+   - 配合 **Oink** 等局域网键鼠共享工具，遥控器只需连接主电脑；鼠标滑到哪台电脑，按住语音键就自动在哪台电脑弹出输入法并实时打字（局域网/Tailscale UDP 直传，延迟 `< 3 ms`）。
+3. **免登录 QQ / 微信的原生全能截图、原位 OCR 与原位翻译**：
+   - 融合 **Snipaste / PixPin / 微信截图** 的高频体验：零延迟标注与橡皮擦、原位 OCR 框选复制、微信式原位覆盖翻译、置顶贴图（悬停关闭/原地标注/擦除/旋转/缩略图折叠）、防吸顶栏长截图、纯 Rust 区域录 GIF 与全局划词翻译。
 
 ---
 
-## 权限隔离与低内存架构
+## 🖼️ 界面预览
 
-| 进程 | 权限级别 | 职责与内存生命周期 |
+采用 **Google Material Design 3** 规范打造原生客户端（关闭设置窗口即彻底释放 UI/GPU 显存，后台常驻仅保留极轻托盘进程）：
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <b>设备状态与五步实时诊断</b><br/><br/>
+      <img src="docs/screenshots/ui_device.png" alt="设备状态与五步诊断" />
+    </td>
+    <td width="50%" align="center">
+      <b>1:1 实体遥控器与 14 键三态可视化映射</b><br/><br/>
+      <img src="docs/screenshots/ui_keys.png" alt="14键可视化映射" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <b>7 种语音输入法预设与双机语音直传</b><br/><br/>
+      <img src="docs/screenshots/ui_voice.png" alt="语音输入与双机直传" />
+    </td>
+    <td width="50%" align="center">
+      <b>截图、置顶贴图、长截图、录 GIF、OCR 与翻译</b><br/><br/>
+      <img src="docs/screenshots/ui_capture.png" alt="截图OCR翻译工作台" />
+    </td>
+  </tr>
+</table>
+
+---
+
+## 🚀 核心功能矩阵
+
+### 1. 无线语音麦克风与 14 键效率遥控
+- **40 ms 低延迟语音流**：纯 Rust `DecryptionSBC2` + 定点 SBC 解码，支持 `0 ~ +30 dB` 数字增益、松手收尾延迟调节、话筒 5 秒试听自检、语音结束自动回车发送。
+- **内置 7 种语音输入法预设**：微信输入法 (`WeType` `Left Alt+Z`)、豆包 (`Right Alt`)、搜狗 (`Right Ctrl`)、讯飞 (`F6`)、Windows 原生听写 (`Win+H`)、纯无线麦模式、自定义热键。
+- **14 键三态自定义（单击 / 双击 260ms / 长按 550ms）**：支持 38 种动作（原生窗口切换、全屏纯黑模拟息屏、硬件息屏、粘贴/撤销/发送、一键呼出截图/OCR/翻译/贴图等），并支持**按真遥控器一键校准未知键码**。
+- **防误触守护**：`WH_KEYBOARD_LL` 低级钩子自动拦截语音键 `F5` 刷新、屏蔽浏览器主页键与 `F6/F7` 误触。
+
+### 2. 📡 双机无缝跨屏语音（配合 Oink 键鼠共享）
+- **遥控器只需连接主电脑（电脑 A）**：无需来回重配蓝牙，也无需开启 Oink 音频插件（彻底避免虚拟声卡格式冲突）。
+- **自动感知 Oink 鼠标焦点**：
+  - 鼠标在 **电脑 A** 时：触发电脑 A 本机输入法并写入电脑 A 虚拟麦；
+  - 鼠标滑到 **电脑 B** 时：电脑 A 自动检测 Oink 远端焦点（`OinkCursorCover`），通过局域网/Tailscale UDP（仅 ~34 KB/s，延迟 `< 3 ms`）发送 `VoiceStart / PCM / VoiceStop` 信令，由 **电脑 B 直接触发本机输入法并精准上屏**。
+- **副电脑零门槛**：电脑 B 仅需运行用户态接收端（约 **6 MB** 内存，无需蓝牙、无需 ETW 管理员服务）。
+
+### 3. 📸 原生极速截图、原位 OCR/翻译、贴图、长截图与录 GIF
+- **零延迟原生标注**：DXGI Desktop Duplication 多屏抓图（含全黑首帧自动过滤与 GDI 无缝回退），拖动绘制画笔/矩形/圆角/椭圆/箭头/曲线/高亮/聚光/马赛克/模糊/遮挡/序号/标尺/激光笔采用原生 Win32 GDI 零拷贝预览（`< 0.1 ms`），高分屏丝滑无卡顿。
+- **原生中文文字标注 + 可撤销橡皮擦**：原生 Win32 `EDIT` 控件完美支持中文输入法候选框，ClearType 抗锯齿渲染；一级工具栏内置**橡皮擦（`E`）**，所有添加/擦除/清空均可 `Ctrl+Z` / `Ctrl+Shift+Z` 撤销重做。
+- **微信式原位 OCR 与原位覆盖翻译**：
+  - 点击 **`OCR`（`O`）**：画面与选框保持不动，直接在原图文字上单击/拖框多选/双击选段，`Ctrl+C` 即刻复制；
+  - 点击 **`翻译`（`T`）**：画面保持不动，自动采样原图背景色并自适应浅/深字色、自动缩放折行与防重叠，将译文精准覆盖在原文对应位置；支持一键对照原文，**贴图/保存/复制均直接带译文输出**。
+- **置顶贴图（Snipaste / PixPin 同款手感）**：
+  - 鼠标悬停贴图右上角浮现 **`[标注]` `[复制]` `[100%]` `[×]`**，一键关闭或原地标注（含画笔/箭头/矩形/马赛克/模糊/橡皮/撤销/重做/清空）；
+  - 支持双击/`Esc` 关闭、**鼠标中键还原 100%**、`Shift+双击` 折叠为迷你缩略图、`R`/`Shift+R` 旋转 90°、`H`/`V` 翻转、滚轮缩放、`Ctrl+滚轮` 或数字键 `1–9, 0` 调透明度。
+- **长截图 & 纯 Rust 区域录 GIF**：
+  - 截图工具栏一键发起**滚动长截图**（自动探测并剔除网页顶部 Sticky Header 吸顶栏）；
+  - 一键发起**区域录 GIF**（纯 Rust 编码，零 FFmpeg，支持全局 `F8` 暂停/继续、`F9` 完成保存，相邻静止帧自动合并瘦身）。
+- **离线 OCR & 多引擎翻译**：支持 RapidOCR PP-OCRv4（ONNX Runtime 动态加载，闲置 90 秒自动卸载归零内存）+ Windows 内置 WinRT OCR 兜底；翻译支持本地 Magpie → OpenAI 兼容 LLM → 免费翻译自动回退。
+
+---
+
+## 🏗️ 权限隔离与极低内存架构
+
+| 进程 | 权限级别 | 职责与内存占用 |
 | :--- | :--- | :--- |
-| `dangbei-etw.exe` | `SYSTEM` / 最高权限计划任务 | **仅**订阅 `BthPort` ETW 并通过受限 SDDL 命名管道 (`\\.\pipe\DangbeiRemoteSuiteEtw` + `PIPE_REJECT_REMOTE_CLIENTS`) 转发数据包。空闲常驻 < 5 MB。 |
-| `dangbei-suite.exe` | 普通用户 (`asInvoker`) | 托盘常驻、语音解码推流、WASAPI、热键/按键映射、原生截图与置顶贴图、`\\.\pipe\DangbeiRemoteSuiteControl`。空闲目标 10–15 MB（合计 **≤ 20 MB**）。 |
-| `dangbei-suite.exe --ui` | 普通用户（按需子进程） | `eframe`/`glow` 五标签设置与 OCR/翻译工作台，运行时加载系统微软雅黑/宋体字体；**关闭窗口即调用 `exit(0)`，100% 释放 UI/GPU/字体内存**。 |
-| `dangbei-suite.exe --ocr-worker` | 普通用户（按需子进程） | 仅在调用 RapidOCR ONNX 时按需拉起，通过 `\\.\pipe\DangbeiRemoteSuiteOcr` 提供服务，**闲置 `idle_unload_secs`（默认 90 秒）后自动退出**，闲置占用 0 MB。 |
+| `dangbei-etw.exe` | `SYSTEM` 计划任务 | 仅订阅 `BthPort` ETW 并通过受限 SDDL 本地命名管道转发帧数据。常驻 **~3–6 MB**。 |
+| `dangbei-suite.exe` | 普通用户 (`asInvoker`) | 托盘常驻、语音解码、WASAPI、双机 UDP 转发/接收、按键映射、原生截图与贴图。常驻 **~8–10 MB**。 |
+| `dangbei-suite.exe --ui` | 普通用户（按需子进程） | Material Design 3 设置界面，**关闭窗口即退出释放 100% 显存与内存**。 |
+| `dangbei-suite.exe --ocr-worker` | 普通用户（按需子进程） | 仅在调用 RapidOCR ONNX 时拉起，闲置 90 秒自动退出，平时 **0 MB**。 |
 
 ---
 
-## 首次使用引导（重要）
+## ⚡ 快速上手
 
-1. **配对蓝牙遥控器**：在 Windows「蓝牙和其他设备」中配对当贝蓝牙遥控器（设备标识通常包含 `Dangbei` 或 `VID_1D5A` / `PID_C081`）。
-2. **安装并配置 VB-Cable**：
-   - 安装 [VB-Audio Virtual Cable](https://vb-audio.com/Cable/)。
-   - 打开「Windows 声音设置 → 录制 → `CABLE Output` → 属性 → 高级」，将默认格式设为 **`1 声道，16 位，48000 Hz`**（与输入法录音格式匹配，可在套件「设备」与「语音」页自动核验）。
-   - 将语音输入法或 Windows 默认麦克风设为 `CABLE Output`。
-3. **启用 ETW 完整蓝牙语音日志与后台任务**：
-   - 运行 `release\install.ps1`（或在设置界面「引导与支持」中点击 **安装并启动 ETW 任务**，触发一次 UAC）。
-   - 该操作会写入 `HKLM\SYSTEM\CurrentControlSet\Services\BthPort\Parameters\EtwLogSensitiveData = 1` 并注册 `DangbeiRemoteSuiteETW` 计划任务。
-   - **首次开启 `EtwLogSensitiveData = 1` 后请重启一次 Windows**，否则系统蓝牙驱动会截断 60 字节语音数据包。
+1. **下载安装**：前往 **[Releases](https://github.com/228983641/dangbei-remote-suite/releases/latest)** 下载最新 `dangbei-remote-suite-vX.Y.Z-win-x64.zip`，解压后双击运行 `release\install.cmd`（按提示点一次 UAC 授权，自动完成安装、注册 ETW 任务与启动）。
+2. **配对蓝牙遥控器**：在 Windows「蓝牙和其他设备」中配对当贝遥控器（`Dangbei` / `1D5A:C081`）。
+3. **安装并设置 VB-Cable**（[免费下载 VB-Cable](https://vb-audio.com/Cable/)）：
+   - 按 `Win + R` 输入 `mmsys.cpl` 回车 → 切到 **「录制」** → 将 **`CABLE Output (VB-Audio Virtual Cable)`** 设为默认麦克风；
+   - 双击 `CABLE Output` → **「高级」** → 将默认格式改为 **`1 通道，16 位，48000 Hz (DVD 音质)`**（重要：微信输入法强依赖单声道 16-bit 48kHz）；
+   - 切到 **「播放」**，确保默认扬声器仍为你的真实音箱/耳机（不要设成 `CABLE Input`）。
+4. **首次重启**：首次写入 `EtwLogSensitiveData = 1` 后重启一次 Windows 即可开启完整 60B 蓝牙语音流，之后开箱即用。
 
 ---
 
-## 默认全局快捷键与遥控器按键
+## ⌨️ 常用快捷键速查
 
-### 全局快捷键（可在「截图/OCR/翻译」页修改）
-- `Ctrl + Alt + A`：区域截图（支持标注、置顶贴图、保存 PNG、复制剪贴板）
-- `Ctrl + Alt + O`：截图识别文字（离线 OCR 并自动复制结果，弹出工作台）
-- `Ctrl + Alt + T`：截图并翻译（OCR + 翻译并自动复制译文，弹出工作台）
-
-### 遥控器默认映射（14 键）
-| 按键 | 单击默认动作 | 双击 (260 ms) | 长按 (550 ms) |
-| :--- | :--- | :--- | :--- |
-| `voice`（语音键） | 按住说话 / 语音推流（锁定） | — | — |
-| `power`（电源键） | 全屏纯黑模拟息屏切换 | — | — |
-| `up` / `down` | 向上翻页 (`PageUp`) / 向下翻页 (`PageDown`) | — | — |
-| `left` / `right` | 原生切换到上一个 / 下一个软件窗口 | — | — |
-| `ok`（确认键） | 发送消息 (`Enter`) | — | — |
-| `back`（返回键） | 返回 / 取消 (`Esc`) | — | — |
-| `home`（主页键） | 全屏纯黑模拟息屏切换（已屏蔽浏览器主页） | — | — |
-| `menu`（菜单键） | 粘贴 (`Ctrl+V`) | — | — |
-| `vol_up` / `vol_down` | 保持系统音量默认 | — | — |
-| `side_red`（侧边红键） | 撤销重说 (`Ctrl+Z`) | QQ 截图 (`Ctrl+Alt+A`) | 清空输入框 |
-| `side_white`（侧边白键） | 微信输入法常用词 (`V3`) | 系统剪贴板 (`Win+V`) | 窗口置顶切换 |
+| 场景 | 快捷键 / 手势 | 功能 |
+| :--- | :--- | :--- |
+| **全局** | `Ctrl + Alt + A` / `O` / `T` / `D` | 区域截图 / 截图 OCR / 截图翻译 / 全局划词翻译 |
+| **截图遮罩** | `O` / `T` / `P`（或 `F3`） / `E` / `X` | 原位 OCR / 原位翻译 / 置顶贴图 / 橡皮擦 / 文字标注 |
+| **截图遮罩** | `右键` | 分层回退（退文字 → 退原位 → 退工具 → 清选区 → 退截图，绝不误删） |
+| **截图遮罩** | `方向键` / `Ctrl+方向键` / `Shift+方向键` / `滚轮` | 1px 移动 / 扩大 / 缩小选区 / 实时调画笔粗细 |
+| **截图遮罩** | `Ctrl + C` / `Ctrl + S` / `Ctrl + Z` / `Ctrl + Shift + Z` | 复制（图或选中文字）/ 保存 PNG / 撤销 / 重做 |
+| **贴图窗口** | `双击` 或 `Esc` 或右上角 `×` / `中键` / `Shift+双击` | 关闭贴图 / 还原 100% / 折叠为缩略图 |
+| **贴图窗口** | `Space` / `R` / `H` / `V` / `滚轮` / `1–9, 0` | 开关原地标注 / 旋转 90° / 水平翻转 / 垂直翻转 / 缩放 / 透明度 |
+| **录 GIF** | 全局 `F8` / 全局 `F9` / `Esc` | 暂停或继续 / 完成并保存 GIF / 取消 |
 
 ---
 
-## OCR 与翻译配置说明
+## 🛠️ 从源码编译与测试
 
-- **配置文件**：`%LOCALAPPDATA%\DangbeiRemoteSuite\config.json`（首次运行且不存在时自动只读迁移旧版 `DangbeiRemoteMic\config.json` 中的键码与语音配置）。
-- **PP-OCRv4 模型目录**：`%LOCALAPPDATA%\DangbeiRemoteSuite\models\ppocr-v4\`，包含 `onnxruntime.dll` (`v1.22.0`)、`ch_PP-OCRv4_det_infer.onnx`、`ch_ppocr_mobile_v2.0_cls_infer.onnx`、`ch_PP-OCRv4_rec_infer.onnx` 与 `ppocr_keys_v1.txt`，可在界面一键从 HuggingFace 或 ModelScope 下载。
-- **在线更新**：内置 GitHub Release 更新检查（直接读取 `/releases/latest` 重定向，无 60 次/小时 API 限流），下载 `dangbei-remote-suite-vX.Y.Z-win-x64.zip` 后自动校验 `PK` 与 PE `MZ` 头并完成双权限替换。
-
----
-
-## 开发构建、测试与打包
-
-环境要求：Windows 10/11 x64、Rust MSVC 工具链（`%USERPROFILE%\.cargo\bin`）、MSVC Build Tools & Windows SDK。
+环境要求：Windows 10/11 x64、Rust MSVC 工具链（`1.85+`）、Visual Studio Build Tools（MSVC & Windows SDK）。
 
 ```powershell
-# 1. 确保 cargo 在 PATH 中
-$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+# 运行全工作区单元测试（103/103）
+cargo test --workspace -- --test-threads=1
 
-# 2. 运行全工作区测试
-cargo test --workspace
-
-# 3. 编译 Release 二进制 (target\release\dangbei-suite.exe & dangbei-etw.exe)
-cargo build --release --workspace
-
-# 4. 打包 dist\dangbei-remote-suite-v<ver>-win-x64.zip
+# 打包发行版（dist\dangbei-remote-suite-v<ver>-win-x64.zip）
 .\release\package-release.ps1
 
-# 5. 安装到 %ProgramFiles%\DangbeiRemoteSuite（按需触发一次 UAC）
+# 安装到 %ProgramFiles%\DangbeiRemoteSuite
 .\release\install.ps1
-
-# 6. 卸载并清理计划任务与注册表项
-.\release\uninstall.ps1
 ```
+
+---
+
+## ❤️ 赞赏与支持
+
+如果 **当贝无线麦与截图套件** 帮你省下了麦克风的钱、告别了为了截图登录微信/QQ 的烦恼、或大幅提升了双机 AI 语音输入效率，欢迎请作者喝杯咖啡 ☕！
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="320">
+      <b>微信赞赏 / 收款码</b><br/><br/>
+      <img src="assets/donate_wechat.png" alt="微信赞赏与收款码" width="260" />
+    </td>
+    <td align="center" width="320">
+      <b>支付宝收款码</b><br/><br/>
+      <img src="assets/donate_alipay.jpg" alt="支付宝收款码" width="260" />
+    </td>
+  </tr>
+</table>
+</div>
+
+---
+
+## 📄 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源，欢迎 Star ⭐、提 Issue 或提交 PR！
