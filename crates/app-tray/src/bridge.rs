@@ -10,7 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use audio_win::keyboard_hook::{F5SwallowHook, set_browser_home_disabled};
-use audio_win::net_audio::{LanAudioReceiver, LanAudioSender};
+use audio_win::net_audio::{
+    LanAudioEvent, LanAudioReceiver, LanAudioSender, is_oink_controlling_remote,
+};
 use audio_win::send_input::{WinHotkeyExecutor, tap_hotkey};
 use audio_win::wasapi::{AudioDeviceInfo, VirtualMicSink, list_output_devices};
 use audio_win::window_ops::{ActionCallbacks, SuiteAction, execute_action};
@@ -141,6 +143,7 @@ struct BridgeInner {
     key_mapper: KeyMapperEngine,
     hotkey_exec: WinHotkeyExecutor,
     voice_active: bool,
+    voice_routed_remote: bool,
     f5_held: bool,
     last_voice_frame_at: Option<Instant>,
     session_voice_frames: u64,
@@ -215,6 +218,7 @@ impl HbgBridge {
             key_mapper,
             hotkey_exec,
             voice_active: false,
+            voice_routed_remote: false,
             f5_held: false,
             last_voice_frame_at: None,
             session_voice_frames: 0,
@@ -289,12 +293,48 @@ impl HbgBridge {
                 let _ = self.sink.start();
                 let sink = Arc::clone(&self.sink);
                 let inner = Arc::clone(&self.inner);
-                match LanAudioReceiver::start(lan.port, &lan.token, move |pcm, rms| {
-                    sink.push_pcm_16k(pcm);
-                    if let Ok(mut st) = inner.lock() {
-                        st.voice_frames = st.voice_frames.saturating_add(1);
-                        st.current_rms = rms;
-                        st.last_activity = "📡 正在接收双机语音流...".to_owned();
+                match LanAudioReceiver::start(lan.port, &lan.token, move |ev| match ev {
+                    LanAudioEvent::VoiceStart => {
+                        if let Ok(mut st) = inner.lock() {
+                            st.last_voice_frame_at = Some(Instant::now());
+                            if !st.voice_active {
+                                st.voice_active = true;
+                                st.voice_routed_remote = false;
+                                st.session_voice_frames = 0;
+                                st.hotkey_exec.on_voice_start();
+                                st.last_activity = "📡 远程语音输入中（电脑 B）...".to_owned();
+                            }
+                        }
+                    }
+                    LanAudioEvent::Pcm { pcm, rms } => {
+                        sink.push_pcm_16k(&pcm);
+                        if let Ok(mut st) = inner.lock() {
+                            st.voice_frames = st.voice_frames.saturating_add(1);
+                            st.session_voice_frames = st.session_voice_frames.saturating_add(1);
+                            st.current_rms = rms;
+                            st.last_voice_frame_at = Some(Instant::now());
+                        }
+                    }
+                    LanAudioEvent::VoiceStop { auto_send } => {
+                        let mut stopped = false;
+                        if let Ok(mut st) = inner.lock() {
+                            if st.voice_active {
+                                st.voice_active = false;
+                                st.session_voice_frames = 0;
+                                st.current_rms = 0.0;
+                                st.hotkey_exec.on_voice_stop();
+                                st.last_activity = "📡 远程语音输入结束".to_owned();
+                                stopped = true;
+                            }
+                        }
+                        if stopped && auto_send {
+                            let _ = thread::Builder::new()
+                                .name("DangbeiRemoteAutoSend".to_owned())
+                                .spawn(|| {
+                                    thread::sleep(Duration::from_millis(650));
+                                    tap_hotkey("enter");
+                                });
+                        }
                     }
                 }) {
                     Ok(rx) => {
@@ -340,6 +380,7 @@ impl HbgBridge {
         let now_ms = monotonic_ms();
         let mut actions_to_run: Vec<String> = Vec::new();
         let mut should_stop_voice = false;
+        let mut stopped_was_remote = false;
         let mut auto_send = false;
         let mut finalize_wav: Option<(PathBuf, Vec<i16>)> = None;
         let mut fast = false;
@@ -364,7 +405,9 @@ impl HbgBridge {
                         if last.elapsed() >= timeout {
                             let session_frames = st.session_voice_frames;
                             let in_mic_test = st.mic_test_started_at.is_some();
+                            stopped_was_remote = st.voice_routed_remote;
                             st.voice_active = false;
+                            st.voice_routed_remote = false;
                             st.session_voice_frames = 0;
                             st.current_rms = 0.0;
                             st.decoder.reset();
@@ -395,19 +438,29 @@ impl HbgBridge {
         }
 
         if should_stop_voice {
-            let mut st = self.inner.lock().unwrap();
-            st.hotkey_exec.on_voice_stop();
-            st.last_activity = "语音输入结束".to_owned();
-            drop(st);
-            if auto_send {
-                // Wait briefly on a background thread for IME to commit recognized text before Enter,
-                // matching the Python reference (650 ms) without blocking DangbeiBridgeTick.
-                let _ = thread::Builder::new()
-                    .name("DangbeiAutoSend".to_owned())
-                    .spawn(|| {
-                        thread::sleep(Duration::from_millis(650));
-                        tap_hotkey("enter");
-                    });
+            if stopped_was_remote {
+                if let Ok(guard) = self.lan_sender.lock()
+                    && let Some(ref sender) = *guard
+                {
+                    sender.send_voice_stop(auto_send);
+                }
+                let mut st = self.inner.lock().unwrap();
+                st.last_activity = "📡 远端语音输入结束（电脑 B）".to_owned();
+            } else {
+                let mut st = self.inner.lock().unwrap();
+                st.hotkey_exec.on_voice_stop();
+                st.last_activity = "语音输入结束".to_owned();
+                drop(st);
+                if auto_send {
+                    // Wait briefly on a background thread for IME to commit recognized text before Enter,
+                    // matching the Python reference (650 ms) without blocking DangbeiBridgeTick.
+                    let _ = thread::Builder::new()
+                        .name("DangbeiAutoSend".to_owned())
+                        .spawn(|| {
+                            thread::sleep(Duration::from_millis(650));
+                            tap_hotkey("enter");
+                        });
+                }
             }
         }
 
@@ -589,17 +642,41 @@ impl HbgBridge {
         let weak_down = Arc::downgrade(self);
         let on_f5_down: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(b) = weak_down.upgrade() {
-                let mut st = b.inner.lock().unwrap();
-                st.f5_held = true;
-                st.last_voice_frame_at = Some(Instant::now());
-                if !st.voice_active {
-                    st.voice_active = true;
-                    st.session_voice_frames = 0;
-                    st.decoder.reset();
-                    if st.mic_test_started_at.is_none() {
-                        st.hotkey_exec.on_voice_start();
+                let has_sender = b
+                    .lan_sender
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.is_ready()))
+                    .unwrap_or(false);
+                let mut send_remote_start = false;
+                {
+                    let mut st = b.inner.lock().unwrap();
+                    st.f5_held = true;
+                    st.last_voice_frame_at = Some(Instant::now());
+                    if !st.voice_active {
+                        let in_mic_test = st.mic_test_started_at.is_some();
+                        let route_remote =
+                            !in_mic_test && has_sender && is_oink_controlling_remote();
+                        st.voice_active = true;
+                        st.voice_routed_remote = route_remote;
+                        st.session_voice_frames = 0;
+                        st.decoder.reset();
+                        if !in_mic_test {
+                            if route_remote {
+                                send_remote_start = true;
+                                st.last_activity = "📡 语音键按下 -> 正在输入到电脑 B...".to_owned();
+                            } else {
+                                st.hotkey_exec.on_voice_start();
+                                st.last_activity = "语音键按下，正在语音输入...".to_owned();
+                            }
+                        }
                     }
-                    st.last_activity = "语音键按下，正在语音输入...".to_owned();
+                }
+                if send_remote_start
+                    && let Ok(guard) = b.lan_sender.lock()
+                    && let Some(ref sender) = *guard
+                {
+                    sender.send_voice_start();
                 }
             }
         });
@@ -728,17 +805,32 @@ impl HbgBridge {
         let now_ms = monotonic_ms();
         match frame.msg {
             PipeMessage::Voice60(bytes) => {
+                let has_sender = self
+                    .lan_sender
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.is_ready()))
+                    .unwrap_or(false);
+                let mut send_remote_start = false;
                 let (pcm, rms, in_mic_test) = {
                     let mut st = self.inner.lock().unwrap();
                     let in_mic_test = st.mic_test_started_at.is_some();
                     if !st.voice_active {
+                        let route_remote =
+                            !in_mic_test && has_sender && is_oink_controlling_remote();
                         st.voice_active = true;
+                        st.voice_routed_remote = route_remote;
                         st.session_voice_frames = 0;
                         st.decoder.reset();
                         if !in_mic_test {
-                            st.hotkey_exec.on_voice_start();
+                            if route_remote {
+                                send_remote_start = true;
+                                st.last_activity = "📡 正在语音输入到电脑 B...".to_owned();
+                            } else {
+                                st.hotkey_exec.on_voice_start();
+                                st.last_activity = "🎙️ 正在语音输入...".to_owned();
+                            }
                         }
-                        st.last_activity = "🎙️ 正在语音输入...".to_owned();
                     }
                     st.last_voice_frame_at = Some(Instant::now());
                     st.voice_frames = st.voice_frames.saturating_add(1);
@@ -754,6 +846,12 @@ impl HbgBridge {
                     (pcm, rms, in_mic_test)
                 };
                 let _ = rms;
+                if send_remote_start
+                    && let Ok(guard) = self.lan_sender.lock()
+                    && let Some(ref sender) = *guard
+                {
+                    sender.send_voice_start();
+                }
                 if !in_mic_test {
                     self.sink.push_pcm_16k(&pcm);
                     if let Ok(guard) = self.lan_sender.lock()

@@ -15,8 +15,49 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub const PACKET_MAGIC: &[u8; 4] = b"DBAU";
+pub const PACKET_VOICE_START: &[u8; 4] = b"DBVS";
+pub const PACKET_VOICE_STOP: &[u8; 4] = b"DBVE";
 pub const HEADER_LEN: usize = 16;
 pub const MAX_SAMPLES_PER_PACKET: usize = 512;
+
+/// Event received from the main PC over LAN/Tailscale UDP.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LanAudioEvent {
+    Pcm { pcm: Vec<i16>, rms: f32 },
+    VoiceStart,
+    VoiceStop { auto_send: bool },
+}
+
+/// Detect whether Oink KVM currently has cursor/keyboard focus moved to a remote PC.
+/// When Oink hands control to a secondary PC, it shows its `OinkCursorCover` window
+/// or brings `OinkForegroundOwner` to the foreground on the host PC.
+pub fn is_oink_controlling_remote() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetClassNameW, GetForegroundWindow, IsWindowVisible,
+    };
+    use windows::core::w;
+
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(w!("OinkCursorCover"), None)
+            && !hwnd.is_invalid()
+            && IsWindowVisible(hwnd).as_bool()
+        {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() {
+            let mut cls = [0u16; 64];
+            let n = GetClassNameW(fg, &mut cls);
+            if n > 0 {
+                let s = String::from_utf16_lossy(&cls[..n as usize]);
+                if s == "OinkForegroundOwner" || s == "OinkCursorCover" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 /// Stable 32-bit FNV-1a hash of the shared LAN token.
 pub fn token_hash(token: &str) -> u32 {
@@ -41,6 +82,40 @@ pub fn encode_pcm_packet(token: &str, seq: u32, pcm_16k: &[i16]) -> Vec<u8> {
         buf.extend_from_slice(&s.to_le_bytes());
     }
     buf
+}
+
+/// Encode a VoiceStart or VoiceStop control packet (16 bytes).
+pub fn encode_control_packet(magic: &[u8; 4], token: &str, seq: u32, flags: u16) -> [u8; HEADER_LEN] {
+    let mut buf = [0u8; HEADER_LEN];
+    buf[0..4].copy_from_slice(magic);
+    buf[4..8].copy_from_slice(&token_hash(token).to_le_bytes());
+    buf[8..12].copy_from_slice(&seq.to_le_bytes());
+    buf[12..14].copy_from_slice(&flags.to_le_bytes());
+    buf
+}
+
+/// Decode any valid LAN audio or voice-control datagram.
+pub fn decode_lan_packet(buf: &[u8], expected_token_hash: u32) -> Option<LanAudioEvent> {
+    if buf.len() < HEADER_LEN {
+        return None;
+    }
+    let th = u32::from_le_bytes(buf[4..8].try_into().ok()?);
+    if th != expected_token_hash {
+        return None;
+    }
+    if &buf[0..4] == PACKET_VOICE_START {
+        return Some(LanAudioEvent::VoiceStart);
+    }
+    if &buf[0..4] == PACKET_VOICE_STOP {
+        let flags = u16::from_le_bytes(buf[12..14].try_into().ok()?);
+        return Some(LanAudioEvent::VoiceStop {
+            auto_send: (flags & 1) != 0,
+        });
+    }
+    let (_seq, pcm) = decode_pcm_packet(buf, expected_token_hash)?;
+    let sum_sq: f64 = pcm.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    let rms = ((sum_sq / pcm.len() as f64).sqrt() / 32_768.0) as f32;
+    Some(LanAudioEvent::Pcm { pcm, rms })
 }
 
 /// Decode and validate a UDP datagram into `(seq, pcm_16k)`.
@@ -121,6 +196,30 @@ impl LanAudioSender {
         self.sent_packets.load(Ordering::Relaxed)
     }
 
+    pub fn send_voice_start(&self) -> bool {
+        let (Some(sock), Some(addr)) = (&self.socket, self.target) else {
+            return false;
+        };
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let pkt = encode_control_packet(PACKET_VOICE_START, &self.token, seq, 0);
+        // Send twice back-to-back over UDP for near-zero packet-loss risk on control edge
+        let ok1 = sock.send_to(&pkt, addr).is_ok();
+        let _ = sock.send_to(&pkt, addr);
+        ok1
+    }
+
+    pub fn send_voice_stop(&self, auto_send: bool) -> bool {
+        let (Some(sock), Some(addr)) = (&self.socket, self.target) else {
+            return false;
+        };
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let flags = if auto_send { 1u16 } else { 0u16 };
+        let pkt = encode_control_packet(PACKET_VOICE_STOP, &self.token, seq, flags);
+        let ok1 = sock.send_to(&pkt, addr).is_ok();
+        let _ = sock.send_to(&pkt, addr);
+        ok1
+    }
+
     pub fn send_pcm_16k(&self, pcm_16k: &[i16]) -> bool {
         let (Some(sock), Some(addr)) = (&self.socket, self.target) else {
             return false;
@@ -148,9 +247,9 @@ pub struct LanAudioReceiver {
 }
 
 impl LanAudioReceiver {
-    pub fn start<F>(port: u16, token: &str, mut on_pcm: F) -> std::io::Result<Self>
+    pub fn start<F>(port: u16, token: &str, mut on_event: F) -> std::io::Result<Self>
     where
-        F: FnMut(&[i16], f32) + Send + 'static,
+        F: FnMut(LanAudioEvent) + Send + 'static,
     {
         let sock = UdpSocket::bind(("0.0.0.0", port))?;
         sock.set_read_timeout(Some(Duration::from_millis(200)))?;
@@ -169,13 +268,9 @@ impl LanAudioReceiver {
                 while !stop_bg.load(Ordering::Acquire) {
                     match sock.recv_from(&mut buf) {
                         Ok((n, _src)) => {
-                            if let Some((_seq, pcm)) = decode_pcm_packet(&buf[..n], expected_hash) {
-                                let sum_sq: f64 =
-                                    pcm.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-                                let rms =
-                                    ((sum_sq / pcm.len() as f64).sqrt() / 32_768.0) as f32;
+                            if let Some(ev) = decode_lan_packet(&buf[..n], expected_hash) {
                                 recv_bg.fetch_add(1, Ordering::Relaxed);
-                                on_pcm(&pcm, rms);
+                                on_event(ev);
                             }
                         }
                         Err(_) => {
@@ -241,8 +336,8 @@ mod tests {
     #[test]
     fn udp_loopback_sender_and_receiver_roundtrip() {
         let (tx, rx) = mpsc::channel();
-        let receiver = LanAudioReceiver::start(0, "dangbei-test", move |pcm, rms| {
-            let _ = tx.send((pcm.to_vec(), rms));
+        let receiver = LanAudioReceiver::start(0, "dangbei-test", move |ev| {
+            let _ = tx.send(ev);
         })
         .expect("bind receiver");
 
@@ -250,13 +345,27 @@ mod tests {
         let sender = LanAudioSender::new("127.0.0.1", port, "dangbei-test");
         assert!(sender.is_ready());
 
+        assert!(sender.send_voice_start());
+        let ev_start = rx.recv_timeout(Duration::from_secs(2)).expect("receive start");
+        assert_eq!(ev_start, LanAudioEvent::VoiceStart);
+        // Drain duplicate redundancy packet
+        let _ = rx.recv_timeout(Duration::from_millis(100));
+
         let samples: Vec<i16> = vec![12000; 128];
         assert!(sender.send_pcm_16k(&samples));
 
-        let (got, rms) = rx.recv_timeout(Duration::from_secs(2)).expect("receive pcm");
-        assert_eq!(got, samples);
-        assert!(rms > 0.3);
-        assert_eq!(receiver.received_packets(), 1);
+        let ev_pcm = rx.recv_timeout(Duration::from_secs(2)).expect("receive pcm");
+        match ev_pcm {
+            LanAudioEvent::Pcm { pcm, rms } => {
+                assert_eq!(pcm, samples);
+                assert!(rms > 0.3);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        assert!(sender.send_voice_stop(true));
+        let ev_stop = rx.recv_timeout(Duration::from_secs(2)).expect("receive stop");
+        assert_eq!(ev_stop, LanAudioEvent::VoiceStop { auto_send: true });
         receiver.stop();
     }
 }
