@@ -149,16 +149,20 @@ pub fn is_vbcable_name(name: &str) -> bool {
 }
 
 pub fn select_vbcable_device(devices: &[AudioDeviceInfo]) -> Option<AudioDeviceInfo> {
-    // Strictly prefer "CABLE Input" (explicitly excluding "16ch") over other vb-audio devices.
+    let is_16ch = |name: &str| {
+        let l = name.to_ascii_lowercase();
+        l.contains("16ch") || l.contains("16 ch")
+    };
+    // Strictly prefer "CABLE Input" (explicitly excluding "16ch" / "16 ch") over other vb-audio devices.
     if let Some(d) = devices.iter().find(|d| {
         let l = d.name.to_ascii_lowercase();
-        l.contains("cable input") && !l.contains("16ch")
+        l.contains("cable input") && !is_16ch(&d.name)
     }) {
         return Some(d.clone());
     }
     if let Some(d) = devices
         .iter()
-        .find(|d| d.is_vbcable && !d.name.to_ascii_lowercase().contains("16ch"))
+        .find(|d| d.is_vbcable && !is_16ch(&d.name))
     {
         return Some(d.clone());
     }

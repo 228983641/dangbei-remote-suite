@@ -257,6 +257,71 @@ pub fn show(ui: &mut egui::Ui, state: &mut UiState) {
                 "auto_send_after_voice": auto_send
             }));
         }
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    // 4. Dual-PC LAN / Tailscale UDP Voice Relay Card (Works seamlessly with Oink KVM)
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(
+            RichText::new("双机局域网语音直传（配合 Oink 键鼠共享）")
+                .size(15.5)
+                .strong()
+                .color(M3_ON_SURFACE),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("遥控器只需连接主电脑；开启后主电脑解码的语音会通过 UDP (<3ms) 同步推送到副电脑 VB-Cable，配合 Oink 鼠标滑到哪台就在哪台语音打字。")
+                .size(12.2)
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("工作模式：").size(12.8).color(TEXT_MUTED));
+            for (val, label) in [
+                ("off", "关闭（仅本机）"),
+                ("sender", "发射端（主电脑）"),
+                ("receiver", "接收端（副电脑）"),
+            ] {
+                if m3_filter_chip(ui, state.config.lan_audio.mode == val, label).clicked() {
+                    state.config.lan_audio.mode = val.to_owned();
+                    state.send_config_patch(serde_json::json!({
+                        "lan_audio": state.config.lan_audio
+                    }));
+                }
+            }
+        });
+
+        if state.config.lan_audio.mode != "off" {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if state.config.lan_audio.mode == "sender" {
+                    ui.label(RichText::new("副电脑 IP：").size(12.8).color(TEXT_MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.config.lan_audio.target_host)
+                            .desired_width(150.0)
+                            .hint_text("如 100.69.208.127"),
+                    );
+                    ui.add_space(8.0);
+                }
+                ui.label(RichText::new("UDP 端口：").size(12.8).color(TEXT_MUTED));
+                let mut port_val = state.config.lan_audio.port as u32;
+                if ui
+                    .add(egui::DragValue::new(&mut port_val).range(1024..=65535))
+                    .changed()
+                {
+                    state.config.lan_audio.port = port_val as u16;
+                }
+                ui.add_space(8.0);
+                if ui.add(tonal_button("应用双机设置")).clicked() {
+                    state.send_config_patch(serde_json::json!({
+                        "lan_audio": state.config.lan_audio
+                    }));
+                }
+            });
+        }
 
         ui.add_space(8.0);
         ui.separator();

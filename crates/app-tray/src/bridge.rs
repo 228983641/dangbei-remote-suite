@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use audio_win::keyboard_hook::{F5SwallowHook, set_browser_home_disabled};
+use audio_win::net_audio::{LanAudioReceiver, LanAudioSender};
 use audio_win::send_input::{WinHotkeyExecutor, tap_hotkey};
 use audio_win::wasapi::{AudioDeviceInfo, VirtualMicSink, list_output_devices};
 use audio_win::window_ops::{ActionCallbacks, SuiteAction, execute_action};
@@ -173,6 +174,8 @@ pub struct HbgBridge {
     tick_stop: Arc<AtomicBool>,
     tick_thread: Mutex<Option<JoinHandle<()>>>,
     reconnect_seq: AtomicU64,
+    lan_sender: Mutex<Option<LanAudioSender>>,
+    lan_receiver: Mutex<Option<LanAudioReceiver>>,
 }
 
 impl HbgBridge {
@@ -248,10 +251,70 @@ impl HbgBridge {
             tick_stop: Arc::new(AtomicBool::new(false)),
             tick_thread: Mutex::new(None),
             reconnect_seq: AtomicU64::new(0),
+            lan_sender: Mutex::new(None),
+            lan_receiver: Mutex::new(None),
         });
 
+        let initial_lan = bridge.config().lan_audio;
+        bridge.apply_lan_audio_config(&initial_lan);
         bridge.spawn_tick_loop();
         bridge
+    }
+
+    fn apply_lan_audio_config(&self, lan: &core_proto::config::LanAudioConfig) {
+        if let Some(rx) = self.lan_receiver.lock().unwrap().take() {
+            rx.stop();
+        }
+        *self.lan_sender.lock().unwrap() = None;
+
+        match lan.mode.trim().to_ascii_lowercase().as_str() {
+            "sender" => {
+                if !lan.target_host.trim().is_empty() {
+                    let sender = LanAudioSender::new(&lan.target_host, lan.port, &lan.token);
+                    let ready = sender.is_ready();
+                    let target_str = sender
+                        .target_addr()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| format!("{}:{}", lan.target_host, lan.port));
+                    *self.lan_sender.lock().unwrap() = Some(sender);
+                    let mut st = self.inner.lock().unwrap();
+                    if ready {
+                        st.last_activity = format!("📡 双机语音发射已开启 -> {target_str}");
+                    } else {
+                        st.last_error = format!("双机发射目标地址无效：{target_str}");
+                    }
+                }
+            }
+            "receiver" => {
+                let _ = self.sink.start();
+                let sink = Arc::clone(&self.sink);
+                let inner = Arc::clone(&self.inner);
+                match LanAudioReceiver::start(lan.port, &lan.token, move |pcm, rms| {
+                    sink.push_pcm_16k(pcm);
+                    if let Ok(mut st) = inner.lock() {
+                        st.voice_frames = st.voice_frames.saturating_add(1);
+                        st.current_rms = rms;
+                        st.last_activity = "📡 正在接收双机语音流...".to_owned();
+                    }
+                }) {
+                    Ok(rx) => {
+                        let bound = rx
+                            .bound_addr()
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|| format!("0.0.0.0:{}", lan.port));
+                        *self.lan_receiver.lock().unwrap() = Some(rx);
+                        let mut st = self.inner.lock().unwrap();
+                        st.last_error.clear();
+                        st.last_activity = format!("📡 双机语音接收就绪，监听 UDP {bound}");
+                    }
+                    Err(e) => {
+                        let mut st = self.inner.lock().unwrap();
+                        st.last_error = format!("双机语音接收端口 {} 绑定失败: {e}", lan.port);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn spawn_tick_loop(self: &Arc<Self>) {
@@ -394,6 +457,7 @@ impl HbgBridge {
 
             cfg
         };
+        self.apply_lan_audio_config(&updated.lan_audio);
         Ok(updated)
     }
 
@@ -551,6 +615,12 @@ impl HbgBridge {
 
         let _ = self.hook.start(Some(on_f5_down), Some(on_f5_up));
         let _ = self.sink.start();
+        self.apply_lan_audio_config(&cfg.lan_audio);
+
+        if cfg.lan_audio.mode.eq_ignore_ascii_case("receiver") {
+            // Receiver PC does not need Bluetooth ETW admin helper; UDP audio relay is already live.
+            return Ok(());
+        }
 
         self.connect_etw_pipe_internal()
     }
@@ -686,6 +756,11 @@ impl HbgBridge {
                 let _ = rms;
                 if !in_mic_test {
                     self.sink.push_pcm_16k(&pcm);
+                    if let Ok(guard) = self.lan_sender.lock()
+                        && let Some(ref sender) = *guard
+                    {
+                        sender.send_pcm_16k(&pcm);
+                    }
                 }
             }
             PipeMessage::Key8(rep) => {
@@ -1413,6 +1488,10 @@ impl HbgBridge {
             let _ = jh.join();
         }
         self.stop_service();
+        if let Some(rx) = self.lan_receiver.lock().unwrap().take() {
+            rx.stop();
+        }
+        *self.lan_sender.lock().unwrap() = None;
         let _ = self.ocr_worker.shutdown_if_running();
         self.close_all_pins();
     }

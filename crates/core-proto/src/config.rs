@@ -136,6 +136,30 @@ impl Default for UpdaterConfig {
     }
 }
 
+/// Dual-PC LAN/Tailscale ultra-low-latency 16 kHz mono PCM voice relay configuration.
+/// - `"off"`: local VB-Cable only (default)
+/// - `"sender"`: main PC (connected to Dangbei Bluetooth remote) plays locally AND forwards PCM over UDP
+/// - `"receiver"`: secondary PC listens on UDP and feeds received PCM directly into its local VB-Cable
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LanAudioConfig {
+    pub mode: String,
+    pub target_host: String,
+    pub port: u16,
+    pub token: String,
+}
+
+impl Default for LanAudioConfig {
+    fn default() -> Self {
+        Self {
+            mode: "off".to_owned(),
+            target_host: String::new(),
+            port: 39821,
+            token: "dangbei".to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -159,6 +183,7 @@ pub struct AppConfig {
     pub ocr: OcrConfig,
     pub translation: TranslationConfig,
     pub updater: UpdaterConfig,
+    pub lan_audio: LanAudioConfig,
 }
 
 impl Default for AppConfig {
@@ -184,6 +209,7 @@ impl Default for AppConfig {
             ocr: OcrConfig::default(),
             translation: TranslationConfig::default(),
             updater: UpdaterConfig::default(),
+            lan_audio: LanAudioConfig::default(),
         }
     }
 }
